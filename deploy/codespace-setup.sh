@@ -18,7 +18,7 @@ echo "== python venv (core tools, Phases 1-4) =="
 python3 -m venv .venv
 .venv/bin/pip install -q --upgrade pip
 .venv/bin/pip install -q --timeout 180 \
-  "torch==2.5.1" "torchaudio==2.5.1" \
+  "torch>=2.5,<2.10" "torchaudio>=2.5,<2.10" \
   --index-url https://download.pytorch.org/whl/cpu
 .venv/bin/pip install -q --timeout 180 -r requirements.txt
 
@@ -26,7 +26,7 @@ if [ "${BADIX_AI:-0}" = "1" ]; then
   echo "== .venv-ai (Phase 5 heavy AI; several GB, slow) =="
   python3 -m venv .venv-ai
   .venv-ai/bin/pip install -q --timeout 180 \
-    "torch==2.5.1" "torchaudio==2.5.1" \
+    "torch>=2.5,<2.10" "torchaudio>=2.5,<2.10" \
     --index-url https://download.pytorch.org/whl/cpu
   .venv-ai/bin/pip install -q --timeout 180 -r requirements-ai.txt
   .venv-ai/bin/pip install -q --no-deps audiocraft "xformers==0.0.28.post3"
