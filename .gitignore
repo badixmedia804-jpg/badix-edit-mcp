@@ -7,3 +7,4 @@ test/*.jpg
 test/*.wav
 test/*.srt
 test/*.json
+.venv-ai/

@@ -61,4 +61,26 @@ Har phase ka record: tools, test evidence (asal numbers), commit, honest limits.
 - Honest limits: geq masks 4K par slow; reverse poori clip memory mein load
   karta hai (chhoti clips ke liye); stabilize ka test sirf run+duration hai,
   quality subjective hai
+- Commit: 318096a (pushed)
+
+## Phase 4 — AI Batch 1 ✅ (2026-12-10)
+- Tools (5 naye, kul 34): remove_background (rembg), isolate_vocals (Demucs),
+  auto_reframe (OpenCV Haar face-track), long_to_shorts (energy windows),
+  track_object (OpenCV CSRT/KCF)
+- Install: torch 2.5.1+cpu + torchaudio 2.5.1+cpu (CPU index, pinned —
+  unpinned torchaudio CPU index par mila hi nahi), demucs 4.1.0,
+  rembg 2.0.91, opencv-contrib-python-headless 5.1.0 (+ scipy, scikit-image,
+  pymatting, numba waghera). Models: u2netp 4.57MB, htdemucs ~80MB download
+- Test: **7/7 PASS** (test_phase4.py / test-phase4.log)
+  - Cutout: 20 frames 640x360, 0.585s/frame, corner [254,0,253] magenta,
+    face [225,176,167] mehfooz; frame visually clean
+  - Demucs: 10s clip runtime 67.9s (download samet); vocals RMS music-half
+    −80.75dB vs speech-half −18.87dB; accompaniment −18.78 vs −60.83dB
+  - Reframe face: 360x640, face_samples 4/4, crop chehre par centred (frame verified)
+  - Shorts: bursts 10–20s/40–50s par bilkul sahi clips (starts 10, 40)
+  - CSRT: success_rate 1.0, box cx 50 → 565 track hua
+- Honest limits: CPU par AI slow hai (cutout ~0.6s/frame chhote model par,
+  u2net full aur slow hoga; Demucs ~7x realtime se slow shared CPU par);
+  Haar face detection profile/tilted chehron par miss kar sakta hai (fallback
+  centre crop, tool bata deta hai); shorts energy-based hain, semantic nahi
 - Commit: (push ke baad)

@@ -1207,5 +1207,384 @@ def stabilize_video(input_path: str, output_path: str,
                            output_path, info["duration_s"] / 2, output_path)})
 
 
+# ============================================================
+# Phase 4 — AI BATCH 1: background cutout (rembg), vocal isolation
+# (Demucs), auto-reframe (OpenCV face track), long-to-shorts,
+# object tracking (OpenCV CSRT/KCF). CPU-only; runtimes measured
+# and returned — these tools are slow on CPU and say so.
+# ============================================================
+
+def _frame_pipe_in(path, width, height):
+    return subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-an",
+         "-vf", f"scale={width}:{height}", "-f", "rawvideo",
+         "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def _frame_pipe_out(path, width, height, fps, preset="medium"):
+    return subprocess.Popen(
+        ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
+         *VCODEC, "-preset", preset, "-crf", "18", "-an", path],
+        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def _mux_original_audio(video_temp, original, output_path):
+    """Attach the original file's audio (re-encoded AAC) to a processed
+    video; video stream copied (it is already our uniform encode)."""
+    if _probe(original)["audio"]["codec"]:
+        _run(["ffmpeg", "-y", "-v", "error", "-i", video_temp, "-i", original,
+              "-map", "0:v", "-map", "1:a", "-c:v", "copy", *ACODEC,
+              "-shortest", output_path])
+    else:
+        _run(["ffmpeg", "-y", "-v", "error", "-i", video_temp,
+              "-f", "lavfi", "-i",
+              "anullsrc=channel_layout=stereo:sample_rate=48000",
+              "-map", "0:v", "-map", "1:a", "-c:v", "copy", *ACODEC,
+              "-shortest", output_path])
+
+
+_REMBG_SESSIONS = {}
+
+
+@mcp.tool()
+def remove_background(input_path: str, output_path: str, model: str = "u2net",
+                      background_color: str = "black",
+                      background_path: str = "",
+                      preset: str = "medium") -> str:
+    """AI background cutout (rembg/U2Net) frame by frame, composited over a
+    solid color or a background image. model: 'u2net' (quality, ~170MB
+    download), 'u2netp' (fast/small), 'isnet-general-use'. CPU: expect
+    roughly 0.5-3 s/frame at 640px — keep clips short. Returns probe,
+    frames processed and measured seconds/frame."""
+    import time
+    import numpy as np
+    from PIL import Image
+    from rembg import new_session, remove
+    info = _probe(input_path)
+    w, h = info["video"]["width"], info["video"]["height"]
+    fps = info["video"]["fps"] or 25
+    if model not in _REMBG_SESSIONS:
+        _REMBG_SESSIONS[model] = new_session(model)
+    session = _REMBG_SESSIONS[model]
+    if background_path:
+        bg_img = Image.open(background_path).convert("RGB").resize((w, h))
+    else:
+        hexcol = background_color.lstrip("#")
+        rgb = (tuple(int(hexcol[i:i + 2], 16) for i in (0, 2, 4))
+               if len(hexcol) == 6 else (0, 0, 0))
+        bg_img = Image.new("RGB", (w, h), rgb)
+    tmp = tempfile.mktemp(suffix=".mp4", prefix="badix-cutout-")
+    dec = _frame_pipe_in(input_path, w, h)
+    enc = _frame_pipe_out(tmp, w, h, fps, preset)
+    frame_bytes = w * h * 3
+    count, t0 = 0, time.time()
+    try:
+        while True:
+            raw = dec.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            img = Image.frombytes("RGB", (w, h), raw)
+            cut = remove(img, session=session)  # RGBA
+            comp = bg_img.copy()
+            comp.paste(cut, (0, 0), cut)
+            enc.stdin.write(comp.tobytes())
+            count += 1
+    finally:
+        dec.stdout.close(); dec.wait()
+        enc.stdin.close(); enc.wait()
+    elapsed = time.time() - t0
+    try:
+        _mux_original_audio(tmp, input_path, output_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return json.dumps({
+        "probe": _probe(output_path), "model": model,
+        "frames_processed": count,
+        "seconds_per_frame": round(elapsed / max(1, count), 3),
+        "evidence_frame": _evidence_frame(
+            output_path, info["duration_s"] / 2, output_path)})
+
+
+@mcp.tool()
+def isolate_vocals(input_path: str, output_vocals: str,
+                   output_accompaniment: str = "",
+                   model: str = "htdemucs") -> str:
+    """AI vocal isolation (Demucs). Writes the vocals stem (and optionally
+    the accompaniment = everything else). CPU: a 15s clip takes on the
+    order of a minute; model downloads ~80MB on first use. Returns probes
+    and measured runtime."""
+    import time
+    import numpy as np
+    import torch
+    from demucs.apply import apply_model
+    from demucs.pretrained import get_model
+    t0 = time.time()
+    demucs_model = get_model(model)
+    demucs_model.cpu().eval()
+    sr = demucs_model.samplerate
+    p = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", input_path, "-ac", "2", "-ar", str(sr),
+         "-f", "f32le", "-"], capture_output=True, timeout=600)
+    wav = np.frombuffer(p.stdout, dtype=np.float32).reshape(-1, 2).T.copy()
+    if wav.shape[1] == 0:
+        raise ValueError(f"no audio decoded from {input_path}")
+    ref = wav.mean(0)
+    wav_t = torch.from_numpy(wav)
+    wav_t = (wav_t - ref.mean()) / (ref.std() + 1e-8)
+    with torch.no_grad():
+        sources = apply_model(demucs_model, wav_t[None], device="cpu",
+                              shifts=0, split=True, overlap=0.25)[0]
+    sources = sources * (ref.std() + 1e-8) + ref.mean()
+    names = demucs_model.sources
+    voc = sources[names.index("vocals")].numpy()
+    result = {"model": model, "sources": names,
+              "runtime_s": round(time.time() - t0, 1)}
+
+    def save(stem, path):
+        raw = np.clip(stem.T, -1, 1).astype(np.float32).tobytes()
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ac", "2",
+               "-ar", str(sr), "-i", "-"]
+        if path.lower().endswith(".mp3"):
+            cmd += ["-c:a", "libmp3lame", "-b:a", "192k"]
+        elif path.lower().endswith(".wav"):
+            cmd += ["-c:a", "pcm_s16le"]
+        else:
+            cmd += [*ACODEC]
+        cmd += [path]
+        subprocess.run(cmd, input=raw, check=True, timeout=300)
+        return _probe(path)
+
+    result["vocals"] = save(voc, output_vocals)
+    if output_accompaniment:
+        acc = sum(sources[i].numpy() for i, n in enumerate(names)
+                  if n != "vocals")
+        result["accompaniment"] = save(acc, output_accompaniment)
+    return json.dumps(result)
+
+
+@mcp.tool()
+def auto_reframe(input_path: str, output_path: str, width: int = 1080,
+                 height: int = 1920, method: str = "face",
+                 preset: str = "medium") -> str:
+    """Reframe to a new aspect (default 9:16). method 'face': OpenCV Haar
+    face detection sampled every 0.5s, crop window follows the smoothed
+    face centre (falls back to centre crop, and says so, if no face is
+    found). method 'center': static centre crop. Returns probe + how many
+    samples had a face."""
+    import numpy as np
+    info = _probe(input_path)
+    sw, sh = info["video"]["width"], info["video"]["height"]
+    fps = info["video"]["fps"] or 25
+    dur = info["duration_s"]
+    target_ratio = width / height
+    if sw / sh > target_ratio:      # crop width, keep full height
+        crop_w, crop_h = int(sh * target_ratio) // 2 * 2, sh
+    else:                            # crop height, keep full width
+        crop_w, crop_h = sw, int(sw / target_ratio) // 2 * 2
+    centres, face_samples, total_samples = [], 0, 0
+    if method == "face":
+        import cv2
+        cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        sample_w = 320
+        sample_h = int(sh * sample_w / sw) // 2 * 2
+        dec = _frame_pipe_in(input_path, sample_w, sample_h)
+        frame_bytes = sample_w * sample_h * 3
+        step = max(1, int(fps * 0.5))
+        idx, last_cx = 0, 0.5
+        while True:
+            raw = dec.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            if idx % step == 0:
+                total_samples += 1
+                img = np.frombuffer(raw, dtype=np.uint8).reshape(
+                    sample_h, sample_w, 3)
+                gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+                faces = cascade.detectMultiScale(gray, 1.1, 5,
+                                                 minSize=(30, 30))
+                if len(faces):
+                    face_samples += 1
+                    x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+                    last_cx = (x + fw / 2) / sample_w
+                centres.append((idx / fps, last_cx))
+            idx += 1
+        dec.stdout.close(); dec.wait()
+    method_used = method
+    if method == "face" and face_samples == 0:
+        method_used = "center (no face found — fallback)"
+    # smooth centres (moving average over neighbours)
+    if centres:
+        xs = [c for _, c in centres]
+        smooth = []
+        for i in range(len(xs)):
+            lo, hi = max(0, i - 2), min(len(xs), i + 3)
+            smooth.append(sum(xs[lo:hi]) / (hi - lo))
+        centres = [(centres[i][0], smooth[i]) for i in range(len(centres))]
+
+    def centre_x_at(t):
+        if not centres:
+            return 0.5
+        if t <= centres[0][0]:
+            return centres[0][1]
+        for i in range(1, len(centres)):
+            if t <= centres[i][0]:
+                t0, c0 = centres[i - 1]
+                t1, c1 = centres[i]
+                return c0 + (c1 - c0) * (t - t0) / max(1e-6, t1 - t0)
+        return centres[-1][1]
+
+    tmp = tempfile.mktemp(suffix=".mp4", prefix="badix-reframe-")
+    dec = _frame_pipe_in(input_path, sw, sh)
+    enc = _frame_pipe_out(tmp, width, height, fps, preset)
+    frame_bytes = sw * sh * 3
+    idx = 0
+    try:
+        while True:
+            raw = dec.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            img = np.frombuffer(raw, dtype=np.uint8).reshape(sh, sw, 3)
+            cx = centre_x_at(idx / fps) * sw
+            x0 = int(min(max(0, cx - crop_w / 2), sw - crop_w))
+            y0 = (sh - crop_h) // 2
+            crop = img[y0:y0 + crop_h, x0:x0 + crop_w]
+            import cv2
+            resized = cv2.resize(crop, (width, height),
+                                 interpolation=cv2.INTER_LANCZOS4)
+            enc.stdin.write(resized.tobytes())
+            idx += 1
+    finally:
+        dec.stdout.close(); dec.wait()
+        enc.stdin.close(); enc.wait()
+    try:
+        _mux_original_audio(tmp, input_path, output_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return json.dumps({
+        "probe": _probe(output_path), "method_used": method_used,
+        "face_samples": f"{face_samples}/{total_samples}",
+        "crop_size": [crop_w, crop_h],
+        "evidence_frame": _evidence_frame(output_path, dur / 2, output_path)})
+
+
+@mcp.tool()
+def long_to_shorts(input_path: str, output_dir: str, count: int = 3,
+                   clip_s: float = 30.0, vertical: bool = True,
+                   width: int = 720, height: int = 1280,
+                   preset: str = "medium") -> str:
+    """Cut the highest-energy moments of a long video into short clips
+    (audio RMS energy per second, greedy non-overlapping top windows).
+    vertical=True reframes each to 9:16 with blurred background.
+    Returns the clip list with start/end and energy score."""
+    import numpy as np
+    info = _probe(input_path)
+    dur = info["duration_s"]
+    if dur < clip_s:
+        raise ValueError(f"input {dur:.1f}s shorter than clip_s {clip_s}")
+    p = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", input_path, "-ac", "1", "-ar", "8000",
+         "-f", "f32le", "-"], capture_output=True, timeout=900)
+    x = np.frombuffer(p.stdout, dtype=np.float32)
+    per_sec = []
+    for s in range(int(dur)):
+        seg = x[s * 8000:(s + 1) * 8000]
+        per_sec.append(float(np.sqrt(np.mean(seg ** 2))) if len(seg) else 0.0)
+    win = int(clip_s)
+    scores = [(sum(per_sec[s:s + win]) / win, s)
+              for s in range(0, int(dur) - win + 1)]
+    scores.sort(reverse=True)
+    chosen = []
+    for score, s in scores:
+        if all(abs(s - c) >= win for c in chosen):
+            chosen.append(s)
+        if len(chosen) >= count:
+            break
+    os.makedirs(output_dir, exist_ok=True)
+    clips = []
+    for i, s in enumerate(sorted(chosen), 1):
+        raw = os.path.join(output_dir, f"short-{i}-raw.mp4")
+        final = os.path.join(output_dir, f"short-{i}.mp4")
+        extract_segment(input_path, float(s), float(s + win), raw, preset)
+        if vertical:
+            pad_blur_background(raw, final, width, height, 40.0, preset)
+            os.unlink(raw)
+        else:
+            os.replace(raw, final)
+        score = next(sc for sc, ss in scores if ss == s)
+        clips.append({"path": final, "start_s": s, "end_s": s + win,
+                      "energy_score": round(score, 4),
+                      "probe": _probe(final)})
+    return json.dumps({"clips": clips, "method": "audio RMS energy windows"})
+
+
+@mcp.tool()
+def track_object(input_path: str, output_path: str, bbox: list,
+                 tracker: str = "csrt", draw_box: bool = True,
+                 preset: str = "medium") -> str:
+    """Track an object through a video (OpenCV CSRT/KCF). bbox =
+    [x, y, w, h] of the object in the first frame (pixels). Draws the
+    tracking box (optional) and returns sampled track points, success
+    rate and final bbox."""
+    import cv2
+    import numpy as np
+    info = _probe(input_path)
+    w, h = info["video"]["width"], info["video"]["height"]
+    fps = info["video"]["fps"] or 25
+    makers = {"csrt": getattr(cv2, "TrackerCSRT_create", None),
+              "kcf": getattr(cv2, "TrackerKCF_create", None)}
+    if makers.get(tracker) is None:
+        raise ValueError(f"tracker {tracker} unavailable in this OpenCV build")
+    trk = makers[tracker]()
+    tmp = tempfile.mktemp(suffix=".mp4", prefix="badix-track-")
+    dec = _frame_pipe_in(input_path, w, h)
+    enc = _frame_pipe_out(tmp, w, h, fps, preset)
+    frame_bytes = w * h * 3
+    idx, ok_count, points, cur = 0, 0, [], tuple(int(v) for v in bbox)
+    try:
+        while True:
+            raw = dec.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            img = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3).copy()
+            if idx == 0:
+                trk.init(img, cur)
+                ok = True
+            else:
+                ok, cur = trk.update(img)
+                cur = tuple(int(v) for v in cur)
+            if ok:
+                ok_count += 1
+            if draw_box:
+                x, y, bw, bh = cur
+                cv2.rectangle(img, (x, y), (x + bw, y + bh), (0, 255, 0), 3)
+                cv2.circle(img, (x + bw // 2, y + bh // 2), 5, (255, 0, 0), -1)
+            if idx % max(1, int(fps // 2)) == 0:
+                points.append({"t": round(idx / fps, 2),
+                               "cx": cur[0] + cur[2] // 2,
+                               "cy": cur[1] + cur[3] // 2, "ok": bool(ok)})
+            enc.stdin.write(img.tobytes())
+            idx += 1
+    finally:
+        dec.stdout.close(); dec.wait()
+        enc.stdin.close(); enc.wait()
+    try:
+        _mux_original_audio(tmp, input_path, output_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return json.dumps({
+        "probe": _probe(output_path), "tracker": tracker,
+        "frames": idx, "tracked_ok": ok_count,
+        "success_rate": round(ok_count / max(1, idx), 3),
+        "final_bbox": list(cur), "track_points": points,
+        "evidence_frame": _evidence_frame(
+            output_path, info["duration_s"] - 0.3, output_path)})
+
+
 if __name__ == "__main__":
     mcp.run()

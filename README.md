@@ -69,6 +69,25 @@ circle mask corner black/centre white, wipe direction, speed durations).
 Is phase mein motion gate ka aik asal bug bhi pakda aur fix hua: framemd5
 audio frames bhi hash karta tha, jis se gate ghalat FAIL de sakta tha.
 
+## Phase 4 tools — AI Batch 1 (complete, 2026-12-10)
+| Tool | Kaam |
+|---|---|
+| `remove_background` | AI background cutout (rembg/U2Net), rang ya tasveer background par composite |
+| `isolate_vocals` | AI vocal isolation (Demucs) — vocals + accompaniment stems |
+| `auto_reframe` | 9:16 reframe, face ko follow karta crop (OpenCV Haar) ya centre crop |
+| `long_to_shorts` | Lambi video se sab se zyada energy walay hisse kaat kar vertical shorts |
+| `track_object` | Object tracking (OpenCV CSRT/KCF), box draw + track points |
+
+Acceptance test: **7/7 PASS** (`test_phase4.py`) — cutout corner magenta/face
+mehfooz (0.585s/frame, u2netp), Demucs vocals stem music-half −80.75dB vs
+speech-half −18.87dB (10s clip, 67.9s runtime model download samet), face
+reframe 4/4 samples, shorts bilkul loud bursts par (10–20s, 40–50s), CSRT
+tracking success_rate 1.0.
+**Setup note:** torch/torchaudio CPU wheels alag index se (requirements.txt
+mein command di hai); models pehli dafa download hote hain (u2netp 4.6MB,
+htdemucs ~80MB). AI tools CPU par slow hain — har tool apna measured runtime
+return karta hai.
+
 ---
 
 # Doston ke liye asaan setup guide 🎬
@@ -166,6 +185,6 @@ Jab naye tools (Phase 2, 3, ...) aayein:
 
 ## Aage ke phases
 Plan: `PLAN.md` · CapCut features ki mukammal report: `CAPCUT-FEATURES-REPORT.md`
-(Phase 2 text/audio ✅ complete, Phase 3 effects/color ✅ complete, Phase 4–5 AI tools, Phase 6 Codespace connector)
+(Phase 2 text/audio ✅ complete, Phase 3 effects/color ✅ complete, Phase 4 AI ✅ complete, Phase 5 AI tools, Phase 6 Codespace connector)
 
 © BadiX Media
