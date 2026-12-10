@@ -8,3 +8,6 @@ test/*.wav
 test/*.srt
 test/*.json
 .venv-ai/
+ai/checkpoints/
+ai/wav2lip-src/
+test/

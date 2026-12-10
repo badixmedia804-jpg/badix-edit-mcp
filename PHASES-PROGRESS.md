@@ -84,3 +84,51 @@ Har phase ka record: tools, test evidence (asal numbers), commit, honest limits.
   Haar face detection profile/tilted chehron par miss kar sakta hai (fallback
   centre crop, tool bata deta hai); shorts energy-based hain, semantic nahi
 - Commit: (push ke baad)
+
+## Phase 5 — AI batch 2 (2026-12-10)
+- Tools (6 naye, total 40): clone_voice (XTTS v2), generate_music
+  (MusicGen-small), generate_sfx (AudioGen-medium), lip_sync (Wav2Lip),
+  portrait_effect (MediaPipe selfie segmentation: blur-bg/replace-bg/beauty),
+  relight_video (OpenCV CLAHE+gamma, measured luma before/after)
+- Architecture: heavy deps isolated .venv-ai mein, bridge scripts ai/*.py;
+  server _ai_bridge JSON parse karta hai, error par exact wajah deta hai,
+  kabhi fake output nahi
+- Installs (.venv-ai): torch/torchaudio 2.5.1+cpu, transformers 4.57.3
+  (4.46 XTTS tor deta hai, 5.x ko torch>=2.6 chahiye), mediapipe 1.3.0,
+  coqui-tts 0.28.0, audiocraft 1.3.0 (--no-deps; us ke pins av==11/torch==2.1
+  is platform par install nahi hote), xformers 0.0.28.post3, spacy waghera.
+  Models download: XTTS v2 1.8GB, MusicGen-small 1.7GB, AudioGen-medium
+  2.8GB, Wav2Lip checkpoint 435.8MB (HF mirror camenduru/Wav2Lip),
+  selfie_segmenter.tflite. Wav2Lip code: github.com/Rudrabha/Wav2Lip clone
+- Test: test_phase5.py + test_phase5b.py — **5/6 PASS**
+  - relight PASS (mean luma measurably barha, dark clip)
+  - portrait blur-bg PASS: corner [2,47,7] green background blurred, face
+    [229,180,171] mehfooz, 20 frames, runtime 6.1s (mask polarity bug
+    pehle pakra: category mask 0=person/255=background, fix ke baad sahi)
+  - clone_voice PASS: 5.612s English speech, RMS −17.14dB, runtime 138.1s
+    (10s Urdu reference se; XTTS Urdu support nahi karta, CPML non-commercial)
+  - generate_music PASS: 4.94s, RMS −25.0dB, runtime 809.5s download samet
+    (CC-BY-NC)
+  - lip_sync PASS: 72 frames, runtime 24.5s, mouth-region pixel diff
+    [1.11, 1.19, 1.22] asal lecture frame se
+  - generate_sfx **BLOCKED**: AudioGen model download + import OK, lekin
+    generation is shared CPU par mukammal nahi hui — pehli koshish ~24 min
+    (CPU time sirf 39s), dusri thread-limited koshish ~7 min restart par
+    kati; koi output file nahi bani. Wrapper maujood hai, error exact
+    deta hai; MusicGen output ko AudioGen keh kar pass nahi kiya gaya
+- Honest limits: sab AI CPU par slow hai (MusicGen 5s ≈ 13.5 min pehli
+  baar download samet); XTTS Urdu nahi; licenses non-commercial
+  (XTTS CPML, MusicGen/AudioGen CC-BY-NC); Wav2Lip checkpoint git mein
+  nahi (435MB, alag se rakhna hai); face detection Haar-based hai
+
+## Phase 6 — Codespace deploy + Claude.ai connector (local prep, 2026-12-10)
+- server.py mein HTTP/SSE transport: `--transport http|sse --host --port`
+  (stdio default, Claude Code ke liye). Local test PASS: streamable-HTTP
+  initialize handshake, serverInfo badix-edit 1.30.0, HTTP 200
+- deploy/codespace-setup.sh: ffmpeg/fonts, .venv + requirements,
+  BADIX_AI=1 par .venv-ai bhi; aakhir mein server port 8000 par start
+- requirements-ai.txt: working version combination pin ki gayi
+- Baqi (browser steps, parent agent): Codespace resume/create, repo pull,
+  setup script chalana, port 8000 Public karna, Claude.ai mein custom
+  connector add karna: https://<codespace-name>-8000.app.github.dev/mcp,
+  tools list verify karna

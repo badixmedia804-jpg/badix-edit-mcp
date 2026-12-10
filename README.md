@@ -183,8 +183,30 @@ Jab naye tools (Phase 2, 3, ...) aayein:
 
 ---
 
+## Phase 5 — AI tools (total 40 tools)
+Heavy AI tools alag `.venv-ai` mein chalte hain (bridge scripts `ai/`):
+- `clone_voice` — XTTS v2 voice cloning (Urdu support nahi, English/Arabic/Hindi; non-commercial license)
+- `generate_music` — MusicGen-small se AI music (non-commercial license)
+- `generate_sfx` — AudioGen-medium (**is CPU par generation mukammal nahi hoti** — wrapper maujood, GPU par chalega)
+- `lip_sync` — Wav2Lip lip-sync (checkpoint `ai/checkpoints/wav2lip_gan.pth` alag se rakhna hai)
+- `portrait_effect` — MediaPipe background blur/replace, beauty
+- `relight_video` — andheri video ki roshni behtar (measured luma report ke saath)
+
+Setup: `requirements-ai.txt` ke oopar wali hidayat dekhein (install order ahem hai).
+
+## Phase 6 — Codespace + Claude.ai connector
+Server ab HTTP par bhi chalta hai: `python server.py --transport http --port 8000`
+1. GitHub par is repo se Codespace banayein (ya maujooda Codespace resume karein)
+2. Terminal mein: `bash deploy/codespace-setup.sh` (AI tools chahiye hon to `BADIX_AI=1 bash deploy/codespace-setup.sh`)
+3. Codespace ke **Ports** tab mein port **8000** ko **Public** karein
+4. Claude.ai → Settings → Connectors → Add custom connector →
+   URL: `https://<codespace-name>-8000.app.github.dev/mcp`
+5. Tools list mein badix-edit ke tools nazar aayein to setup mukammal hai
+Note: Codespace so jata hai jab istemal na ho — dobara resume karke
+setup script phir chalana hoga (venv mehfooz rehta hai, sirf server start hoga).
+
 ## Aage ke phases
 Plan: `PLAN.md` · CapCut features ki mukammal report: `CAPCUT-FEATURES-REPORT.md`
-(Phase 2 text/audio ✅ complete, Phase 3 effects/color ✅ complete, Phase 4 AI ✅ complete, Phase 5 AI tools, Phase 6 Codespace connector)
+(Phase 2 text/audio ✅, Phase 3 effects/color ✅, Phase 4 AI ✅, Phase 5 AI batch 2 ✅ 5/6, Phase 6 local prep ✅ — Codespace browser steps baqi)
 
 © BadiX Media

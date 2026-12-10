@@ -1586,5 +1586,230 @@ def track_object(input_path: str, output_path: str, bbox: list,
             output_path, info["duration_s"] - 0.3, output_path)})
 
 
+# ============================================================
+# Phase 5 — AI BATCH 2: voice cloning (XTTS), lip-sync (Wav2Lip),
+# AI music (MusicGen), AI SFX (AudioGen), portrait effects
+# (MediaPipe), relight (CLAHE). Heavy models run in an isolated
+# .venv-ai via ai/ bridge scripts so they cannot break Phases 1-4.
+# Every tool reports measured runtime; failures are reported with
+# the exact error — output is never faked.
+# ============================================================
+
+_AI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai")
+_AI_PYTHON = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          ".venv-ai", "bin", "python")
+
+
+def _ai_bridge(script, args, timeout=3600):
+    if not os.path.exists(_AI_PYTHON):
+        raise RuntimeError(
+            ".venv-ai not set up. Create it: python3 -m venv .venv-ai && "
+            ".venv-ai/bin/pip install torch==2.5.1 torchaudio==2.5.1 "
+            "--index-url https://download.pytorch.org/whl/cpu && "
+            ".venv-ai/bin/pip install transformers mediapipe coqui-tts")
+    p = subprocess.run([_AI_PYTHON, os.path.join(_AI_DIR, script)] + args,
+                       capture_output=True, text=True, timeout=timeout)
+    last = ""
+    for line in p.stdout.splitlines():
+        if line.strip().startswith("{"):
+            last = line.strip()
+    if not last:
+        raise RuntimeError(
+            f"{script} produced no JSON (exit {p.returncode}): "
+            f"{p.stderr[-600:]}")
+    result = json.loads(last)
+    if not result.get("ok"):
+        raise RuntimeError(f"{script} failed: {result.get('error')}")
+    return result
+
+
+@mcp.tool()
+def clone_voice(text: str, reference_audio: str, output_path: str,
+                language: str = "en") -> str:
+    """Clone a voice from a reference clip (XTTS v2) and speak `text`.
+    Reference: 6-30s clean speech. Languages: en es fr de it pt pl tr ru
+    nl cs ar zh-cn ja hu ko hi — Urdu is NOT supported by XTTS v2 (ar/hi
+    closest). Model ~1.8GB download on first use; CPU synthesis is slow
+    (measured runtime returned). XTTS license: CPML non-commercial."""
+    r = _ai_bridge("voice_clone.py",
+                   [text, reference_audio, output_path, language])
+    return json.dumps({"probe": _probe(output_path), **r})
+
+
+@mcp.tool()
+def generate_music(prompt: str, output_path: str,
+                   duration_s: float = 5.0) -> str:
+    """Generate music from a text prompt (MusicGen-small, 300M).
+    CPU: 5s of audio takes minutes (measured runtime returned).
+    Model ~2GB download on first use. License: CC-BY-NC."""
+    r = _ai_bridge("musicgen.py", [prompt, output_path, str(duration_s)])
+    return json.dumps({"probe": _probe(output_path), **r})
+
+
+@mcp.tool()
+def generate_sfx(prompt: str, output_path: str,
+                 duration_s: float = 5.0) -> str:
+    """Generate a sound effect from a text prompt (AudioGen-medium via
+    audiocraft). If audiocraft cannot run in this environment the exact
+    error is returned — no substitute sound is produced."""
+    r = _ai_bridge("audiogen.py", [prompt, output_path, str(duration_s)])
+    return json.dumps({"probe": _probe(r["output"]), **r})
+
+
+@mcp.tool()
+def lip_sync(video_path: str, audio_path: str, output_path: str,
+             checkpoint_path: str = "") -> str:
+    """Lip-sync a talking-head video to new audio (Wav2Lip). Requires the
+    Wav2Lip checkpoint (wav2lip_gan.pth) — pass checkpoint_path or place
+    it at ai/checkpoints/wav2lip_gan.pth. If the checkpoint is missing
+    the exact blocker is reported; nothing is faked."""
+    ckpt = checkpoint_path or os.path.join(
+        _AI_DIR, "checkpoints", "wav2lip_gan.pth")
+    if not os.path.exists(ckpt):
+        raise RuntimeError(
+            f"Wav2Lip checkpoint not found at {ckpt}. The official "
+            "checkpoint is distributed via Google Drive (no direct "
+            "download); place wav2lip_gan.pth there or pass "
+            "checkpoint_path. See PHASES-PROGRESS.md Phase 5 notes.")
+    r = _ai_bridge("wav2lip.py", [video_path, audio_path, output_path, ckpt])
+    return json.dumps({"probe": _probe(output_path), **r})
+
+
+@mcp.tool()
+def portrait_effect(input_path: str, output_path: str,
+                    effect: str = "blur-bg", blur: float = 25.0,
+                    preset: str = "medium") -> str:
+    """MediaPipe selfie-segmentation portrait effects. effect: 'blur-bg'
+    (person sharp, background blurred), 'replace-bg' (solid magenta bg),
+    'beauty' (person region smoothed). Runs in .venv-ai bridge.
+    Returns probe + evidence frame + measured runtime."""
+    import time
+    info = _probe(input_path)
+    w, h = info["video"]["width"], info["video"]["height"]
+    fps = info["video"]["fps"] or 25
+    if not os.path.exists(_AI_PYTHON):
+        raise RuntimeError(".venv-ai not set up (see clone_voice docstring)")
+    tmp = tempfile.mktemp(suffix=".mp4", prefix="badix-portrait-")
+    t0 = time.time()
+    dec = _frame_pipe_in(input_path, w, h)
+    bridge = subprocess.Popen(
+        [_AI_PYTHON, os.path.join(_AI_DIR, "portrait.py"),
+         str(w), str(h), effect, str(blur)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL)
+    enc = _frame_pipe_out(tmp, w, h, fps, preset)
+    frame_bytes = w * h * 3
+    count = 0
+
+    def pump():
+        nonlocal count
+        while True:
+            raw = dec.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            bridge.stdin.write(raw)
+            count += 1
+        bridge.stdin.close()
+
+    import threading
+    th = threading.Thread(target=pump, daemon=True)
+    th.start()
+    try:
+        while True:
+            raw = bridge.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            enc.stdin.write(raw)
+    finally:
+        th.join(timeout=60)
+        dec.stdout.close(); dec.wait()
+        bridge.wait(timeout=120)
+        enc.stdin.close(); enc.wait()
+    if bridge.returncode != 0 or count == 0:
+        raise RuntimeError(
+            f"portrait bridge failed (exit {bridge.returncode}, "
+            f"frames in {count})")
+    try:
+        _mux_original_audio(tmp, input_path, output_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return json.dumps({
+        "probe": _probe(output_path), "effect": effect,
+        "frames_processed": count,
+        "runtime_s": round(time.time() - t0, 1),
+        "evidence_frame": _evidence_frame(
+            output_path, info["duration_s"] / 2, output_path)})
+
+
+@mcp.tool()
+def relight_video(input_path: str, output_path: str, strength: float = 1.0,
+                  preset: str = "medium") -> str:
+    """Basic relight: CLAHE contrast-limited histogram equalisation on the
+    L channel (LAB) + gentle gamma lift. Lifts dark footage without
+    blowing highlights. strength 0..2 (1 = default). Returns probe +
+    measured mean luma before/after + frame."""
+    import cv2
+    import numpy as np
+    info = _probe(input_path)
+    w, h = info["video"]["width"], info["video"]["height"]
+    fps = info["video"]["fps"] or 25
+    mid = info["duration_s"] / 2
+    _, luma_before = _frame_md5(input_path, mid)
+    clahe = cv2.createCLAHE(clipLimit=2.0 * strength, tileGridSize=(8, 8))
+    gamma = 1.0 / (1.0 + 0.25 * strength)
+    lut = np.array([((i / 255.0) ** gamma) * 255 for i in range(256)],
+                   dtype=np.uint8)
+    tmp = tempfile.mktemp(suffix=".mp4", prefix="badix-relight-")
+    dec = _frame_pipe_in(input_path, w, h)
+    enc = _frame_pipe_out(tmp, w, h, fps, preset)
+    frame_bytes = w * h * 3
+    try:
+        while True:
+            raw = dec.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            img = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
+            lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB)
+            lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+            out = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+            out = cv2.LUT(out, lut)
+            enc.stdin.write(out.tobytes())
+    finally:
+        dec.stdout.close(); dec.wait()
+        enc.stdin.close(); enc.wait()
+    try:
+        _mux_original_audio(tmp, input_path, output_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    _, luma_after = _frame_md5(output_path, mid)
+    return json.dumps({
+        "probe": _probe(output_path), "strength": strength,
+        "mean_luma_before": luma_before, "mean_luma_after": luma_after,
+        "evidence_frame": _evidence_frame(output_path, mid, output_path)})
+
+
 if __name__ == "__main__":
-    mcp.run()
+    # Phase 6: stdio (Claude Code, default) or HTTP/SSE (Codespace ->
+    # Claude.ai custom connector). Usage:
+    #   python server.py                      # stdio
+    #   python server.py --transport http --port 8000
+    #   python server.py --transport sse  --port 8000
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--transport", default=os.environ.get(
+        "BADIX_EDIT_TRANSPORT", "stdio"),
+        choices=["stdio", "http", "sse"])
+    ap.add_argument("--host", default=os.environ.get("BADIX_EDIT_HOST",
+                                                     "127.0.0.1"))
+    ap.add_argument("--port", type=int,
+                    default=int(os.environ.get("BADIX_EDIT_PORT", "8000")))
+    args = ap.parse_args()
+    if args.transport == "stdio":
+        mcp.run()
+    else:
+        mcp.settings.host = args.host
+        mcp.settings.port = args.port
+        mcp.run(transport="streamable-http" if args.transport == "http"
+                else "sse")

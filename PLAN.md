@@ -8,11 +8,13 @@
 > phases dobara define hue (neeche wala purana plan tareekh ke liye hai):
 > Phase 1 core engine ✅ · Phase 2 text + audio (styles/animations/Whisper
 > captions/karaoke, voice effects/ducking/loudness/denoise/beats) ✅ ·
-> Phase 3 effects/transitions/filters/color/masks/chroma/blend ·
+> Phase 3 effects/transitions/filters/color/masks/chroma/blend ✅ ·
 > Phase 4 AI batch 1 (rembg cutout, Demucs, auto-reframe, long-to-shorts,
-> OpenCV tracking) · Phase 5 AI batch 2 (voice cloning, lip-sync, MusicGen,
-> AudioGen, MediaPipe portrait/body, relight) · Phase 6 Codespace deploy +
-> Claude.ai connector.
+> OpenCV tracking) ✅ · Phase 5 AI batch 2 (voice cloning, lip-sync, MusicGen,
+> AudioGen, MediaPipe portrait/body, relight) ✅ 5/6 (AudioGen generation
+> is CPU par mukammal nahi hui — tafseel PHASES-PROGRESS.md) · Phase 6
+> Codespace deploy + Claude.ai connector: local prep ✅ (HTTP transport +
+> deploy script), browser steps baqi.
 
 ## 1. Maqsad (Goal)
 

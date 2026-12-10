@@ -1,0 +1,26 @@
+# Phase 5 AI batch 2 — isolated .venv-ai (bridge scripts in ai/).
+# Install order matters (version conflicts found the hard way, 2026-12-10):
+#   python3 -m venv .venv-ai
+#   .venv-ai/bin/pip install "torch==2.5.1" "torchaudio==2.5.1" \
+#       --index-url https://download.pytorch.org/whl/cpu
+#   .venv-ai/bin/pip install -r requirements-ai.txt
+#   .venv-ai/bin/pip install --no-deps audiocraft "xformers==0.0.28.post3"
+# (audiocraft's own pins av==11.0.0/torch==2.1.0 cannot install on this
+#  platform; --no-deps + the packages below is the working combination.
+#  transformers must be 4.57.x: 4.46 breaks XTTS, 5.x needs torch>=2.6.)
+transformers==4.57.3
+mediapipe
+coqui-tts
+six
+av
+flashy
+hydra-core
+hydra-colorlog
+omegaconf
+torchmetrics
+sentencepiece
+demucs
+julius
+einops
+spacy
+num2words
