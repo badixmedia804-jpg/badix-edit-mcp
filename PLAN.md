@@ -1,7 +1,18 @@
 # PLAN — Apna Video Editing Tool (MCP Server) for Claude
 
-**Date:** 2026-12-10 · **Status:** Plan — awaiting user approval to build
+**Date:** 2026-12-10 · **Status:** Building — user ordered ALL phases completed
+(2026-12-10). Progress ledger: `PHASES-PROGRESS.md`.
 **Working name:** `badix-edit-mcp`
+
+> **Phase definitions update (2026-12-10):** CapCut-features research ke baad
+> phases dobara define hue (neeche wala purana plan tareekh ke liye hai):
+> Phase 1 core engine ✅ · Phase 2 text + audio (styles/animations/Whisper
+> captions/karaoke, voice effects/ducking/loudness/denoise/beats) ✅ ·
+> Phase 3 effects/transitions/filters/color/masks/chroma/blend ·
+> Phase 4 AI batch 1 (rembg cutout, Demucs, auto-reframe, long-to-shorts,
+> OpenCV tracking) · Phase 5 AI batch 2 (voice cloning, lip-sync, MusicGen,
+> AudioGen, MediaPipe portrait/body, relight) · Phase 6 Codespace deploy +
+> Claude.ai connector.
 
 ## 1. Maqsad (Goal)
 

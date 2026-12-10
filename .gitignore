@@ -4,3 +4,6 @@ __pycache__/
 test/*.mp4
 test/*.jpg
 *.log
+test/*.wav
+test/*.srt
+test/*.json

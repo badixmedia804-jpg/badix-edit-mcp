@@ -25,6 +25,29 @@ ffmpeg hai, lekin har operation aik band, tested function hai.
 Acceptance test: **7/7 PASS** — achi video par motion gate PASS, purani frozen
 video par gate FAIL (identical frames pakde gaye).
 
+## Phase 2 tools — Text + Audio (complete, 2026-12-10)
+| Tool | Kaam |
+|---|---|
+| `add_text_overlay` | Styled text: title / lower-third / caption presets, fade in-out. Urdu text ASS/libass se (drawtext Urdu ko kharab karta hai — frame se sabit) |
+| `add_animated_text` | Animated text: fade, slide-up, typewriter, pop (ASS rendering, Urdu-safe) |
+| `transcribe_captions` | Whisper (faster-whisper, base model) se auto-captions: SRT + word timestamps JSON. Urdu supported |
+| `burn_captions` | Captions video par burn karna — styled ya karaoke (lafz-ba-lafz highlight) |
+| `voice_effect` | Voice presets: deep, high, echo, telephone, robot, studio |
+| `duck_music` | Music voice ke neeche khud-ba-khud dabta hai (sidechain compression) |
+| `measure_loudness` | LUFS / true-peak / loudness-range napna |
+| `normalize_loudness` | Target LUFS par normalize (default −16.8) + output dobara nap kar saboot |
+| `denoise_audio` | FFT denoise (afftdn) |
+| `beat_markers` | Music ke beats + BPM estimate (numpy spectral-flux) |
+
+Acceptance test: **21/21 PASS** (`test_phase2.py`, log `test-phase2.log`) —
+Urdu overlay frame se verified, Whisper ne asal Urdu lecture transcribe kiya,
+ducking naive mix se 4.3dB kam measured, loudness −35.33 → −15.77 LUFS
+(target −16.8), denoise noise RMS −18.9 → −24.6dB, synthetic 120 BPM clicks
+par 120.2 BPM detected.
+
+**Setup note:** Phase 2 ke liye `pip install -r requirements.txt` (faster-whisper
++ numpy add hue). Whisper ka `base` model pehli dafa ~145MB download hota hai.
+
 ---
 
 # Doston ke liye asaan setup guide 🎬
@@ -64,14 +87,14 @@ aik aik karke chalayein:
 ```powershell
 cd $HOME\Documents\badix-edit-mcp
 python -m venv .venv
-.venv\Scripts\pip install "mcp<2"
+.venv\Scripts\pip install -r requirements.txt
 ```
 
 **Mac / Linux:**
 ```bash
 cd ~/Documents/badix-edit-mcp
 python3 -m venv .venv
-.venv/bin/pip install "mcp<2"
+.venv/bin/pip install -r requirements.txt
 ```
 
 ## Step 3 — Claude Code ke saath connect karein
@@ -122,6 +145,6 @@ Jab naye tools (Phase 2, 3, ...) aayein:
 
 ## Aage ke phases
 Plan: `PLAN.md` · CapCut features ki mukammal report: `CAPCUT-FEATURES-REPORT.md`
-(Phase 2 text/audio, Phase 3 effects/color, Phase 4–5 AI tools, Phase 6 Codespace connector)
+(Phase 2 text/audio ✅ complete, Phase 3 effects/color, Phase 4–5 AI tools, Phase 6 Codespace connector)
 
 © BadiX Media

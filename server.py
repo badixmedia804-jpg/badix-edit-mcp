@@ -9,7 +9,9 @@ Design rules (from the Majlis 86 frozen-video failure):
 """
 import hashlib
 import json
+import math
 import os
+import re
 import subprocess
 import tempfile
 
@@ -215,6 +217,617 @@ def render_final(input_paths: list, output_path: str, width: int = 0, height: in
     return json.dumps({"probe": joined, "contact_sheet": sheet,
                        "motion_check": motion,
                        "verified": motion["result"] == "PASS"})
+
+
+# ============================================================
+# Phase 2 — TEXT (styles, animations, Whisper captions, karaoke)
+#           AUDIO (voice effects, ducking, loudness, denoise, beats)
+# Same design rules: uniform encode, real probe values, frame evidence.
+# ============================================================
+
+_FONT_CANDIDATES = {
+    "latin_bold": ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"],
+    "latin": ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+    "urdu_bold": ["/usr/share/fonts/truetype/noto/NotoNastaliqUrdu-Bold.ttf",
+                  "/usr/share/fonts/truetype/noto/NotoNastaliqUrdu-Regular.ttf"],
+    "urdu": ["/usr/share/fonts/truetype/noto/NotoNastaliqUrdu-Regular.ttf"],
+    "arabic_bold": [os.path.expanduser("~/.fonts/Amiri-Bold.ttf"),
+                    os.path.expanduser("~/.fonts/Amiri-Regular.ttf")],
+}
+
+
+def _font(kind):
+    for p in _FONT_CANDIDATES.get(kind, []):
+        if os.path.exists(p):
+            return p
+    return _FONT_CANDIDATES["latin_bold"][0]
+
+
+def _has_arabic_script(text):
+    return any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f"
+               or "\ufb50" <= ch <= "\ufdff" or "\ufe70" <= ch <= "\ufeff"
+               for ch in text)
+
+
+def _evidence_frame(video_path, at_s, output_path):
+    """Grab a proof frame next to the output; returns its path or None."""
+    frame = output_path.rsplit(".", 1)[0] + "-frame.jpg"
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0.0, at_s)),
+              "-i", video_path, "-frames:v", "1", "-q:v", "3", frame], timeout=180)
+        return frame
+    except Exception:
+        return None
+
+
+def _hex_to_ass(color):
+    """'#RRGGBB' or 'RRGGBB' -> ASS &HAABBGGRR (alpha 00 = opaque)."""
+    c = color.lstrip("#")
+    if len(c) != 6:
+        return "&H00FFFFFF"
+    r, g, b = c[0:2], c[2:4], c[4:6]
+    return f"&H00{b}{g}{r}".upper()
+
+
+def _ass_time(s):
+    s = max(0.0, s)
+    h = int(s // 3600); m = int((s % 3600) // 60); sec = s % 60
+    return f"{h}:{m:02d}:{sec:05.2f}"
+
+
+def _ass_escape(text):
+    return text.replace("\\", "").replace("{", "(").replace("}", ")") \
+               .replace("\r\n", "\\N").replace("\n", "\\N")
+
+
+def _write_ass(path, width, height, style, dialogues):
+    """style: dict of ASS style fields. dialogues: list of (start,end,text)."""
+    header = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{style['font']},{style['size']},{style['primary']},"
+        f"{style['secondary']},{style['outline_color']},{style['back_color']},"
+        f"{-1 if style.get('bold', True) else 0},0,0,0,100,100,0,0,"
+        f"{style.get('border_style', 1)},{style.get('outline', 2)},"
+        f"{style.get('shadow', 1)},{style.get('alignment', 2)},"
+        f"{style.get('margin_l', 40)},{style.get('margin_r', 40)},"
+        f"{style.get('margin_v', 40)},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+        "Effect, Text\n")
+    lines = [f"Dialogue: 0,{_ass_time(a)},{_ass_time(b)},Default,,0,0,0,,{t}"
+             for a, b, t in dialogues]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(lines) + "\n")
+
+
+def _burn_ass(input_path, ass_path, output_path, preset="medium"):
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+          "-vf", f"ass={ass_path}:fontsdir=/usr/share/fonts,format=yuv420p",
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+
+
+@mcp.tool()
+def add_text_overlay(input_path: str, output_path: str, text: str,
+                     style: str = "title", font_size: int = 0,
+                     font_color: str = "white", box: bool = True,
+                     box_color: str = "black@0.55", start_s: float = 0.0,
+                     end_s: float = 0.0, fade_s: float = 0.3,
+                     preset: str = "medium") -> str:
+    """Burn styled text onto a video (drawtext). style presets:
+    'title' (big, top-centre), 'lower-third' (left, boxed), 'caption'
+    (bottom-centre, boxed). font_size 0 = auto from frame height.
+    end_s 0 = until end. Urdu/Arabic-script text auto-uses Noto Nastaliq
+    Urdu (ffmpeg libfribidi shaping). Returns probe + evidence frame."""
+    info = _probe(input_path)
+    w, h, dur = info["video"]["width"], info["video"]["height"], info["duration_s"]
+    end = end_s if end_s > start_s else dur
+    presets = {
+        "title":       {"size": int(h * 0.09),  "x": "(w-text_w)/2", "y": str(int(h * 0.07))},
+        "lower-third": {"size": int(h * 0.055), "x": str(int(w * 0.05)), "y": str(int(h * 0.76))},
+        "caption":     {"size": int(h * 0.05),  "x": "(w-text_w)/2", "y": f"h-text_h-{int(h * 0.06)}"},
+    }
+    p = presets.get(style, presets["title"])
+    size = font_size or p["size"]
+    if _has_arabic_script(text):
+        # drawtext renders Urdu as tofu boxes on this ffmpeg build (verified
+        # by frame grab) — route Arabic-script text through ASS/libass,
+        # which shapes Nastaliq correctly.
+        align = {"title": 8, "lower-third": 1, "caption": 2}.get(style, 2)
+        ass_style = {"font": "Noto Nastaliq Urdu", "size": int(size * 1.35),
+                     "primary": _hex_to_ass(font_color if font_color.startswith("#")
+                                            else "#FFFFFF"),
+                     "secondary": _hex_to_ass("#FFFFFF"),
+                     "outline_color": "&H00000000", "back_color": "&H96000000",
+                     "bold": True, "border_style": 3 if box else 1,
+                     "outline": max(2, size // 16), "shadow": 0,
+                     "alignment": align,
+                     "margin_v": int(h * 0.05) if align != 8 else int(h * 0.06),
+                     "margin_l": int(w * 0.05), "margin_r": int(w * 0.05)}
+        fade_ms = int(fade_s * 1000)
+        dialogues = [(start_s, end,
+                      f"{{\\fad({fade_ms},{fade_ms})}}{_ass_escape(text)}")]
+        with tempfile.NamedTemporaryFile("w", suffix=".ass", delete=False,
+                                         encoding="utf-8") as tf:
+            ass_path = tf.name
+        try:
+            _write_ass(ass_path, w, h, ass_style, dialogues)
+            _burn_ass(input_path, ass_path, output_path, preset)
+        finally:
+            os.unlink(ass_path)
+        mid = start_s + (min(end, dur) - start_s) / 2
+        return json.dumps({"probe": _probe(output_path), "style": style,
+                           "rendered_via": "ass (drawtext mangles Urdu)",
+                           "font": "Noto Nastaliq Urdu",
+                           "font_size": ass_style["size"],
+                           "window_s": [start_s, round(end, 3)],
+                           "evidence_frame": _evidence_frame(
+                               output_path, mid, output_path)})
+    font = _font("latin_bold")
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8") as tf:
+        tf.write(text)
+        textfile = tf.name
+    fade = max(0.01, fade_s)
+    alpha = (f"if(lt(t,{start_s + fade:.3f}),(t-{start_s:.3f})/{fade:.3f},"
+             f"if(gt(t,{end - fade:.3f}),({end:.3f}-t)/{fade:.3f},1))")
+    dt = (f"drawtext=fontfile={font}:textfile={textfile}:fontsize={size}:"
+          f"fontcolor={font_color}:x={p['x']}:y={p['y']}:"
+          f"borderw={max(1, size // 24)}:bordercolor=black@0.6:"
+          f"line_spacing={int(size * 0.35)}:"
+          + (f"box=1:boxcolor={box_color}:boxborderw={int(size * 0.35)}:" if box else "")
+          + f"alpha='{alpha}':enable='between(t,{start_s:.3f},{end:.3f})'")
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+              "-vf", dt + ",format=yuv420p",
+              *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    finally:
+        os.unlink(textfile)
+    mid = start_s + (min(end, dur) - start_s) / 2
+    return json.dumps({"probe": _probe(output_path), "style": style,
+                       "font": os.path.basename(font), "font_size": size,
+                       "window_s": [start_s, round(end, 3)],
+                       "evidence_frame": _evidence_frame(output_path, mid, output_path)})
+
+
+@mcp.tool()
+def add_animated_text(input_path: str, output_path: str, text: str,
+                      animation: str = "fade", start_s: float = 0.0,
+                      end_s: float = 0.0, font_size: int = 0,
+                      font_color: str = "#FFFFFF", position: str = "bottom",
+                      preset: str = "medium") -> str:
+    """Burn ANIMATED text (ASS/libass rendering — Urdu shaping safe).
+    animation: 'fade', 'slide-up', 'typewriter' (char-by-char; word-by-word
+    for Urdu/Arabic script so letters stay joined), 'pop' (scale bounce).
+    position: 'bottom', 'center', 'top'. end_s 0 = until end.
+    Returns probe + evidence frame."""
+    info = _probe(input_path)
+    w, h, dur = info["video"]["width"], info["video"]["height"], info["duration_s"]
+    end = end_s if end_s > start_s else dur
+    size = font_size or int(h * 0.075)
+    urdu = _has_arabic_script(text)
+    align = {"bottom": 2, "center": 5, "top": 8}.get(position, 2)
+    if animation == "pop":
+        align = 5  # scale from centre
+    style = {"font": "Noto Nastaliq Urdu" if urdu else "DejaVu Sans",
+             "size": size, "primary": _hex_to_ass(font_color),
+             "secondary": _hex_to_ass(font_color),
+             "outline_color": "&H00000000", "back_color": "&H64000000",
+             "bold": True, "outline": max(2, size // 18), "shadow": 1,
+             "alignment": align, "margin_v": int(h * 0.06)}
+    esc = _ass_escape(text)
+    dialogues = []
+    if animation == "fade":
+        dialogues.append((start_s, end, f"{{\\fad(400,400)}}{esc}"))
+    elif animation == "slide-up":
+        y2 = {"bottom": h - int(h * 0.06), "center": h // 2,
+              "top": int(h * 0.14)}[position if position in ("bottom", "center", "top") else "bottom"]
+        y1 = y2 + int(h * 0.35)
+        dialogues.append((start_s, end,
+                          f"{{\\move({w // 2},{y1},{w // 2},{y2},0,600)\\fad(250,350)}}{esc}"))
+    elif animation == "pop":
+        dialogues.append((start_s, end,
+                          "{\\fscx0\\fscy0\\t(0,320,\\fscx112\\fscy112)"
+                          "\\t(320,480,\\fscx100\\fscy100)\\fad(0,300)}" + esc))
+    elif animation == "typewriter":
+        units = text.split(" ") if urdu else list(text)
+        joiner = " " if urdu else ""
+        window = max(0.5, (end - start_s) * 0.75)
+        step = window / max(1, len(units))
+        for i in range(len(units)):
+            partial = joiner.join(units[:i + 1])
+            a = start_s + i * step
+            b = start_s + (i + 1) * step if i < len(units) - 1 else end
+            dialogues.append((a, b, _ass_escape(partial)))
+    else:
+        raise ValueError(f"unknown animation: {animation}")
+    with tempfile.NamedTemporaryFile("w", suffix=".ass", delete=False,
+                                     encoding="utf-8") as tf:
+        ass_path = tf.name
+    try:
+        _write_ass(ass_path, w, h, style, dialogues)
+        _burn_ass(input_path, ass_path, output_path, preset)
+    finally:
+        os.unlink(ass_path)
+    mid = start_s + (min(end, dur) - start_s) * 0.8
+    return json.dumps({"probe": _probe(output_path), "animation": animation,
+                       "window_s": [start_s, round(end, 3)],
+                       "evidence_frame": _evidence_frame(output_path, mid, output_path)})
+
+
+_WHISPER_MODELS = {}
+
+
+def _srt_time(s):
+    s = max(0.0, s)
+    h = int(s // 3600); m = int((s % 3600) // 60); sec = s % 60
+    return f"{h:02d}:{m:02d}:{sec:06.3f}".replace(".", ",")
+
+
+@mcp.tool()
+def transcribe_captions(input_path: str, output_srt: str, language: str = "auto",
+                        model: str = "base", beam_size: int = 5) -> str:
+    """Transcribe speech with faster-whisper (CPU int8) -> SRT file + a
+    word-timestamps JSON next to it (for karaoke). language: 'auto', 'ur',
+    'en', ... model: 'tiny'/'base'/'small' (base = multilingual default).
+    Returns detected language, segment count and sample lines — the SRT
+    content itself is the evidence."""
+    import numpy as np
+    from faster_whisper import WhisperModel
+    if model not in _WHISPER_MODELS:
+        _WHISPER_MODELS[model] = WhisperModel(model, device="cpu",
+                                              compute_type="int8")
+    wm = _WHISPER_MODELS[model]
+    # Decode with ffmpeg ourselves (16kHz mono float32) — avoids depending on
+    # faster-whisper's bundled PyAV decoder, whose API drifts between versions.
+    p = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", input_path, "-ac", "1", "-ar", "16000",
+         "-f", "f32le", "-"], capture_output=True, timeout=600)
+    audio = np.frombuffer(p.stdout, dtype=np.float32)
+    if len(audio) == 0:
+        raise ValueError(f"no audio decoded from {input_path}")
+    segments, info = wm.transcribe(
+        audio, language=None if language == "auto" else language,
+        beam_size=beam_size, word_timestamps=True, vad_filter=True)
+    segs, words = [], []
+    for seg in segments:
+        text = seg.text.strip()
+        if not text:
+            continue
+        segs.append({"start": round(seg.start, 3), "end": round(seg.end, 3),
+                     "text": text})
+        for wd in (seg.words or []):
+            words.append({"word": wd.word.strip(),
+                          "start": round(wd.start, 3), "end": round(wd.end, 3)})
+    with open(output_srt, "w", encoding="utf-8") as f:
+        for i, s in enumerate(segs, 1):
+            f.write(f"{i}\n{_srt_time(s['start'])} --> {_srt_time(s['end'])}\n"
+                    f"{s['text']}\n\n")
+    words_path = output_srt.rsplit(".", 1)[0] + "-words.json"
+    with open(words_path, "w", encoding="utf-8") as f:
+        json.dump({"language": info.language, "segments": segs,
+                   "words": words}, f, ensure_ascii=False, indent=1)
+    return json.dumps({
+        "srt": output_srt, "words_json": words_path,
+        "language": info.language,
+        "language_probability": round(info.language_probability, 3),
+        "duration_s": round(info.duration, 3),
+        "segments": len(segs), "words": len(words),
+        "sample": [s["text"] for s in segs[:3]]}, ensure_ascii=False)
+
+
+def _parse_srt(path):
+    raw = open(path, encoding="utf-8").read()
+    out = []
+    for block in re.split(r"\n\s*\n", raw.strip()):
+        lines = [l for l in block.splitlines() if l.strip()]
+        m = None
+        for i, l in enumerate(lines):
+            m = re.match(r"(\d+):(\d+):([\d,]+)\s*-->\s*(\d+):(\d+):([\d,]+)", l)
+            if m:
+                text = " ".join(lines[i + 1:])
+                break
+        if not m:
+            continue
+        g = m.groups()
+        start = int(g[0]) * 3600 + int(g[1]) * 60 + float(g[2].replace(",", "."))
+        end = int(g[3]) * 3600 + int(g[4]) * 60 + float(g[5].replace(",", "."))
+        out.append((start, end, text))
+    return out
+
+
+@mcp.tool()
+def burn_captions(input_path: str, output_path: str, captions_path: str,
+                  karaoke: bool = False, words_json: str = "",
+                  font_size: int = 0, font_color: str = "#FFFFFF",
+                  highlight_color: str = "#FFD400", box: bool = True,
+                  preset: str = "medium") -> str:
+    """Burn captions onto video. captions_path: an .srt (styled ASS burn) or
+    a ready .ass (burned as-is). karaoke=True + words_json (from
+    transcribe_captions) generates word-by-word karaoke highlighting:
+    words start in font_color and fill to highlight_color as spoken.
+    Returns probe + evidence frame at the first caption."""
+    info = _probe(input_path)
+    w, h = info["video"]["width"], info["video"]["height"]
+    size = font_size or int(h * 0.055)
+    first_at = 1.0
+    if captions_path.lower().endswith(".ass") and not karaoke:
+        _burn_ass(input_path, captions_path, output_path, preset)
+        return json.dumps({"probe": _probe(output_path), "mode": "ass-as-is",
+                           "evidence_frame": _evidence_frame(
+                               output_path, first_at, output_path)})
+    dialogues = []
+    urdu = False
+    if karaoke:
+        data = json.load(open(words_json, encoding="utf-8"))
+        words = [x for x in data["words"] if x["word"]]
+        urdu = any(_has_arabic_script(x["word"]) for x in words[:20])
+        # group words into lines: max 7 words, break on >0.9s gap
+        lines, cur = [], []
+        for x in words:
+            if cur and (len(cur) >= 7 or x["start"] - cur[-1]["end"] > 0.9):
+                lines.append(cur); cur = []
+            cur.append(x)
+        if cur:
+            lines.append(cur)
+        for line in lines:
+            parts = []
+            for x in line:
+                cs = max(1, int(round((x["end"] - x["start"]) * 100)))
+                parts.append(f"{{\\kf{cs}}}{_ass_escape(x['word'])}")
+            dialogues.append((line[0]["start"], line[-1]["end"],
+                              " ".join(parts)))
+        if lines:
+            first_at = (lines[0][0]["start"] + lines[0][-1]["end"]) / 2
+    else:
+        for start, end, text in _parse_srt(captions_path):
+            urdu = urdu or _has_arabic_script(text)
+            dialogues.append((start, end, _ass_escape(text)))
+        if dialogues:
+            first_at = (dialogues[0][0] + dialogues[0][1]) / 2
+    if not dialogues:
+        raise ValueError("no captions found to burn")
+    style = {"font": "Noto Nastaliq Urdu" if urdu else "DejaVu Sans",
+             "size": int(size * 1.35) if urdu else size,
+             # ASS karaoke: PrimaryColour = sung, SecondaryColour = unsung
+             "primary": _hex_to_ass(highlight_color if karaoke else font_color),
+             "secondary": _hex_to_ass(font_color),
+             "outline_color": "&H00000000", "back_color": "&H96000000",
+             "bold": True, "border_style": 3 if box and not karaoke else 1,
+             "outline": max(2, size // 16), "shadow": 0, "alignment": 2,
+             "margin_v": int(h * 0.05)}
+    with tempfile.NamedTemporaryFile("w", suffix=".ass", delete=False,
+                                     encoding="utf-8") as tf:
+        ass_path = tf.name
+    try:
+        _write_ass(ass_path, w, h, style, dialogues)
+        _burn_ass(input_path, ass_path, output_path, preset)
+    finally:
+        os.unlink(ass_path)
+    return json.dumps({"probe": _probe(output_path),
+                       "mode": "karaoke" if karaoke else "styled-srt",
+                       "caption_lines": len(dialogues),
+                       "evidence_frame": _evidence_frame(
+                           output_path, first_at, output_path)})
+
+
+# ---------- Phase 2 AUDIO ----------
+
+def _has_video(path):
+    return _probe(path)["video"]["codec"] is not None
+
+
+def _render_audio_filter(input_path, output_path, afilter, preset="medium",
+                         extra_input_args=None, filter_complex=None,
+                         map_args=None, duration=None):
+    """Render input through an audio filter. Video (if present) is re-encoded
+    with the uniform settings; audio-only output codec follows extension."""
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    if extra_input_args:
+        cmd += extra_input_args
+    cmd += ["-i", input_path]
+    if filter_complex:
+        cmd += ["-filter_complex", filter_complex]
+    elif afilter:
+        cmd += ["-af", afilter]
+    if map_args:
+        cmd += map_args
+    if duration:
+        cmd += ["-t", str(duration)]
+    if _has_video(input_path):
+        cmd += [*VCODEC, "-preset", preset, "-crf", "18", *ACODEC]
+    elif output_path.lower().endswith(".mp3"):
+        cmd += ["-c:a", "libmp3lame", "-b:a", "192k", "-ac", "2", "-ar", "48000"]
+    elif output_path.lower().endswith(".wav"):
+        cmd += ["-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000"]
+    else:
+        cmd += [*ACODEC]
+    cmd += [output_path]
+    _run(cmd)
+    return _probe(output_path)
+
+
+VOICE_EFFECTS = {
+    "deep":      "rubberband=pitch=0.8,bass=g=4",
+    "high":      "rubberband=pitch=1.3",
+    "echo":      "aecho=0.8:0.88:70:0.45",
+    "telephone": ("highpass=f=300,lowpass=f=3400,"
+                  "equalizer=f=1800:t=q:w=1:g=6,acompressor=threshold=-16dB:ratio=4"),
+    "robot":     ("rubberband=pitch=0.92,chorus=0.6:0.9:40:0.5:0.25:2,"
+                  "equalizer=f=1200:t=q:w=1:g=4"),
+    "studio":    ("highpass=f=80,equalizer=f=150:t=q:w=1:g=2,"
+                  "equalizer=f=3000:t=q:w=1:g=3,"
+                  "acompressor=threshold=-18dB:ratio=3:attack=5:release=150"),
+}
+
+
+@mcp.tool()
+def voice_effect(input_path: str, output_path: str, preset_name: str = "studio",
+                 preset: str = "medium") -> str:
+    """Apply a voice-effect preset. Presets: deep (pitch down + bass),
+    high (pitch up), echo, telephone (band-limited), robot (chorus-based
+    approximation), studio (EQ + compression polish). Works on video
+    (uniform re-encode) or audio-only files."""
+    if preset_name not in VOICE_EFFECTS:
+        raise ValueError(f"unknown preset {preset_name}; "
+                         f"choose from {sorted(VOICE_EFFECTS)}")
+    probe = _render_audio_filter(input_path, output_path,
+                                 VOICE_EFFECTS[preset_name], preset)
+    return json.dumps({"probe": probe, "preset": preset_name,
+                       "filter": VOICE_EFFECTS[preset_name]})
+
+
+@mcp.tool()
+def duck_music(voice_input: str, music_input: str, output_path: str,
+               music_volume_db: float = -8.0, threshold: float = 0.02,
+               ratio: float = 8.0, attack_ms: float = 20.0,
+               release_ms: float = 400.0, preset: str = "medium") -> str:
+    """Mix music under voice with sidechain compression: the music dips
+    automatically whenever the voice speaks. Music is looped/trimmed to the
+    voice length. voice_input may be a video (kept, uniform encode)."""
+    vinfo = _probe(voice_input)
+    dur = vinfo["duration_s"]
+    fc = ("[0:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[voice][sc];"
+          f"[1:a]aresample=48000,aformat=channel_layouts=stereo,"
+          f"volume={music_volume_db}dB[mus];"
+          f"[mus][sc]sidechaincompress=threshold={threshold}:ratio={ratio}:"
+          f"attack={attack_ms}:release={release_ms}[ducked];"
+          "[voice][ducked]amix=inputs=2:duration=first:normalize=0[a]")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", voice_input,
+           "-stream_loop", "-1", "-i", music_input,
+           "-filter_complex", fc]
+    if vinfo["video"]["codec"]:
+        cmd += ["-map", "0:v", "-map", "[a]", *VCODEC, "-preset", preset,
+                "-crf", "18", *ACODEC]
+    elif output_path.lower().endswith(".mp3"):
+        cmd += ["-map", "[a]", "-c:a", "libmp3lame", "-b:a", "192k",
+                "-ac", "2", "-ar", "48000"]
+    elif output_path.lower().endswith(".wav"):
+        cmd += ["-map", "[a]", "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000"]
+    else:
+        cmd += ["-map", "[a]", *ACODEC]
+    cmd += ["-t", str(dur), output_path]
+    _run(cmd)
+    return json.dumps({"probe": _probe(output_path),
+                       "music_volume_db": music_volume_db,
+                       "sidechain": {"threshold": threshold, "ratio": ratio,
+                                     "attack_ms": attack_ms,
+                                     "release_ms": release_ms}})
+
+
+def _measure_loudnorm(path):
+    p = subprocess.run(
+        ["ffmpeg", "-i", path, "-vn",
+         "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
+         "-f", "null", "-"], capture_output=True, text=True, timeout=600)
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", p.stderr, re.S)
+    if not m:
+        raise RuntimeError(f"loudnorm measure failed: {p.stderr[-400:]}")
+    d = json.loads(m.group(0))
+    return {k: float(d[k]) for k in
+            ("input_i", "input_tp", "input_lra", "input_thresh",
+             "target_offset")}
+
+
+@mcp.tool()
+def measure_loudness(input_path: str) -> str:
+    """Measure integrated loudness (LUFS), true peak (dBTP) and loudness
+    range (LU) with ffmpeg loudnorm analysis. Numbers, not estimates."""
+    m = _measure_loudnorm(input_path)
+    return json.dumps({"path": input_path,
+                       "integrated_lufs": m["input_i"],
+                       "true_peak_dbtp": m["input_tp"],
+                       "loudness_range_lu": m["input_lra"]})
+
+
+@mcp.tool()
+def normalize_loudness(input_path: str, output_path: str,
+                       target_lufs: float = -16.8, true_peak: float = -1.5,
+                       preset: str = "medium") -> str:
+    """Two-pass loudness normalization to target LUFS (default -16.8, the
+    Muslims of Allah spec). Uses linear gain when true-peak headroom
+    allows, dynamic loudnorm otherwise — and MEASURES the output to prove
+    the result. Returns before/after measured values."""
+    before = _measure_loudnorm(input_path)
+    gain = target_lufs - before["input_i"]
+    linear = before["input_tp"] + gain <= true_peak
+    af = (f"loudnorm=I={target_lufs}:TP={true_peak}:LRA=11:"
+          f"measured_I={before['input_i']}:measured_TP={before['input_tp']}:"
+          f"measured_LRA={before['input_lra']}:"
+          f"measured_thresh={before['input_thresh']}:"
+          f"offset={before['target_offset']}:"
+          f"linear={'true' if linear else 'false'},aresample=48000")
+    probe = _render_audio_filter(input_path, output_path, af, preset)
+    after = _measure_loudnorm(output_path)
+    return json.dumps({
+        "probe": probe, "target_lufs": target_lufs,
+        "mode": "linear" if linear else "dynamic",
+        "before": {"integrated_lufs": before["input_i"],
+                   "true_peak_dbtp": before["input_tp"]},
+        "after": {"integrated_lufs": after["input_i"],
+                  "true_peak_dbtp": after["input_tp"]}})
+
+
+@mcp.tool()
+def denoise_audio(input_path: str, output_path: str,
+                  noise_reduction_db: float = 15.0,
+                  preset: str = "medium") -> str:
+    """FFT denoise (afftdn) + gentle highpass. noise_reduction_db ~6-20;
+    higher = stronger (watch for artefacts on speech)."""
+    af = f"highpass=f=60,afftdn=nr={noise_reduction_db}:nf=-20"
+    probe = _render_audio_filter(input_path, output_path, af, preset)
+    return json.dumps({"probe": probe,
+                       "noise_reduction_db": noise_reduction_db})
+
+
+@mcp.tool()
+def beat_markers(input_path: str, min_bpm: float = 50.0,
+                 max_bpm: float = 200.0) -> str:
+    """Detect beat timestamps (spectral-flux onset envelope + peak picking,
+    numpy — no librosa needed) and estimate BPM. Returns beat list, count
+    and BPM estimate. Approximation: steady-tempo music works best."""
+    import numpy as np
+    p = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", input_path, "-ac", "1", "-ar", "22050",
+         "-f", "f32le", "-"], capture_output=True, timeout=600)
+    x = np.frombuffer(p.stdout, dtype=np.float32)
+    if len(x) < 22050:
+        raise ValueError("audio too short for beat detection")
+    win, hop = 1024, 256
+    frames = np.lib.stride_tricks.sliding_window_view(x, win)[::hop]
+    mag = np.abs(np.fft.rfft(frames * np.hanning(win), axis=1))
+    flux = np.maximum(0, np.diff(mag, axis=0)).sum(axis=1)
+    flux = np.concatenate([[0], flux])
+    # smooth + adaptive threshold
+    k = 5
+    smooth = np.convolve(flux, np.ones(k) / k, mode="same")
+    thresh = np.median(smooth) + 0.9 * np.std(smooth)
+    min_dist = int((60.0 / max_bpm) * 22050 / hop)
+    beats, last = [], -min_dist
+    for i in range(1, len(smooth) - 1):
+        if (smooth[i] > thresh and smooth[i] >= smooth[i - 1]
+                and smooth[i] >= smooth[i + 1] and i - last >= min_dist):
+            beats.append(round(i * hop / 22050.0, 3))
+            last = i
+    bpm = None
+    if len(beats) >= 4:
+        intervals = np.diff(beats)
+        med = float(np.median(intervals))
+        if med > 0:
+            bpm = 60.0 / med
+            while bpm < 60:
+                bpm *= 2
+            while bpm > 180:
+                bpm /= 2
+            bpm = round(bpm, 1)
+    return json.dumps({"path": input_path, "beat_count": len(beats),
+                       "bpm_estimate": bpm, "beats_s": beats[:500],
+                       "method": "spectral-flux onset peaks (numpy)"})
 
 
 if __name__ == "__main__":
