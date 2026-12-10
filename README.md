@@ -4,7 +4,7 @@ BadiX Media ka apna video editing tool — aik MCP server jo Claude (Claude Code
 Claude chat) ko mehfooz, verified video-editing tools deta hai. Andar engine
 ffmpeg hai, lekin har operation aik band, tested function hai.
 
-## Design usool (Majlis 86 frozen-video failure se seekha gaya)
+## Design usool (aik asal frozen-video failure se seekha gaya)
 - Har encode **identical settings** par: libx264, yuv420p, AAC stereo
 - Stream-copy concat **mamnoo** — joins hamesha uniform re-encode se
 - Har render ke saath **asal ffprobe values + contact sheet + motion check** —
@@ -25,15 +25,103 @@ ffmpeg hai, lekin har operation aik band, tested function hai.
 Acceptance test: **7/7 PASS** — achi video par motion gate PASS, purani frozen
 video par gate FAIL (identical frames pakde gaye).
 
-## Chalana
-```bash
-python3 -m venv .venv && .venv/bin/pip install "mcp<2"
-# Claude Code mein register:
-claude mcp add --scope user badix-edit -- $PWD/.venv/bin/python $PWD/server.py
+---
+
+# Doston ke liye asaan setup guide 🎬
+
+Ye tool aap apne computer par **Claude Code** ke saath laga kar videos edit
+karwa sakte hain. Poora setup taqreeban **10 minute** ka hai. Neeche har step
+tartib se diya hai — bas follow karein.
+
+## Step 0 — Pehle ye 3 cheezein install karein
+1. **Python 3.10 ya us se naya** — https://www.python.org/downloads/
+   (Windows par install karte waqt **"Add Python to PATH"** wala box lazmi tick karein)
+2. **ffmpeg** — https://ffmpeg.org/download.html
+   - Windows: `winget install ffmpeg` (PowerShell mein)
+   - Mac: `brew install ffmpeg`
+   - Linux (Ubuntu/Debian): `sudo apt install ffmpeg`
+3. **Claude Code** — https://claude.com/code (apne Claude account se login karein)
+
+Check karne ke liye terminal/PowerShell mein likhein:
 ```
+python --version
+ffmpeg -version
+claude --version
+```
+Teenon ke version nazar aayein to aage barhein. (Linux/Mac par `python` ki
+jagah `python3` likhna par sakta hai.)
+
+## Step 1 — Tool download karein
+Isi page par upar green **Code** button → **Download ZIP** → ZIP ko kisi
+asaan jagah extract karein, masalan `Documents/badix-edit-mcp`.
+(Jin ko git aata hai: `git clone https://github.com/badixmedia804-jpg/badix-edit-mcp.git`)
+
+## Step 2 — Tool ki library install karein
+Terminal/PowerShell kholein, tool wale folder mein jayein aur ye commands
+aik aik karke chalayein:
+
+**Windows (PowerShell):**
+```powershell
+cd $HOME\Documents\badix-edit-mcp
+python -m venv .venv
+.venv\Scripts\pip install "mcp<2"
+```
+
+**Mac / Linux:**
+```bash
+cd ~/Documents/badix-edit-mcp
+python3 -m venv .venv
+.venv/bin/pip install "mcp<2"
+```
+
+## Step 3 — Claude Code ke saath connect karein
+Usi folder mein rehte hue ye aik command chalayein:
+
+**Windows (PowerShell):**
+```powershell
+claude mcp add --scope user badix-edit -- "$PWD\.venv\Scripts\python.exe" "$PWD\server.py"
+```
+
+**Mac / Linux:**
+```bash
+claude mcp add --scope user badix-edit -- "$PWD/.venv/bin/python" "$PWD/server.py"
+```
+
+## Step 4 — Tasdeeq karein ke connect ho gaya
+```
+claude mcp list
+```
+List mein **`badix-edit: ... - ✓ Connected`** nazar aana chahiye.
+
+## Step 5 — Pehli video edit karwayein
+Claude Code kholein aur aam alfaaz mein kahein, masalan:
+- *"Is video ki maloomat batao: C:\Videos\meri-video.mp4"*
+- *"Is video ke 10 second se 40 second tak ka hissa kaat kar clip.mp4 bana do"*
+- *"In teen clips ko jor kar final.mp4 banao aur check bhi karo ke video frozen to nahi"*
+- *"Is video ko 3840x2160 60fps mein convert karo"*
+
+Har render ke baad tool khud video ki asal maloomat (duration, resolution,
+fps) aur frames ki tasveer de kar tasdeeq karta hai — yani aap ko pata chal
+jata hai ke output sahi bana hai ya nahi.
+
+## Baad mein update kaise karein?
+Jab naye tools (Phase 2, 3, ...) aayein:
+- Git walon ke liye: folder mein `git pull`
+- ZIP walon ke liye: naya ZIP download karke purane folder par extract kar dein
+  (`.venv` folder rehne dein, dobara install ki zarurat nahi)
+
+## Aam masail aur hal
+| Masla | Hal |
+|---|---|
+| `ffmpeg is not recognized` | ffmpeg install karke terminal band karke dobara kholein; Windows par PATH check karein |
+| `python is not recognized` | Python dobara install karein aur "Add Python to PATH" tick karein (ya `py` likh kar dekhein) |
+| `claude mcp list` mein Connected nahi | Step 2 aur 3 dobara karein; folder ka path sahi likha hai ya nahi, check karein |
+| Tool jawab nahi de raha | Claude Code band karke dobara kholein |
+
+---
 
 ## Aage ke phases
 Plan: `PLAN.md` · CapCut features ki mukammal report: `CAPCUT-FEATURES-REPORT.md`
 (Phase 2 text/audio, Phase 3 effects/color, Phase 4–5 AI tools, Phase 6 Codespace connector)
 
-© BadiX Media — private repository.
+© BadiX Media
