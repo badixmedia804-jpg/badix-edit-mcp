@@ -36,4 +36,29 @@ Har phase ka record: tools, test evidence (asal numbers), commit, honest limits.
   ab reproduce nahi hota: us path par frames ab black/empty hain (Majlis 86
   fix-build us folder mein kaam kar rahi hai) — ye tool ki regression nahi,
   test file badal gayi hai
-- Commit: Phase 2 commit (hash git log mein)
+- Commit: 953e49c (pushed)
+
+## Phase 3 — Effects/Transitions/Filters/Color/Masks/Chroma/Blend ✅ (2026-12-10)
+- Tools (11 naye, kul 29): apply_transition (36 xfade types), apply_filter_preset
+  (16 looks), color_grade, chroma_key, apply_mask (circle/soft-rect/letterbox),
+  blend_videos (15 modes), change_speed, reverse_video, zoom_pan (Ken Burns),
+  pad_blur_background, stabilize_video (vidstab 2-pass)
+- Test: **32/32 PASS** (test_phase3.py / test-phase3.log), pixel-level evidence:
+  - xfade fade: 7.034s, mid pixel [121,0,131] purple; wipeleft direction verified
+  - bw pixel [29,29,29] grey; invert red→cyan [2,255,255]
+  - color_grade brightness+0.3: luma 127.3 → 172.7
+  - chroma: corner [0,0,254] blue, centre [255,255,255] white
+    (similarity 0.3 par subject neela padta tha — default 0.2/0.05 kiya)
+  - circle mask corner [0,0,0], centre [255,255,255]; letterbox top black
+  - blend screen [255,0,255] magenta; multiply ~black
+  - speed 2x: 4s→2.08s; 0.5x: 4s→8.007s; reverse box position verified
+  - pad_blur 640x360 → 360x640 exact; stabilize duration kept 4.017s
+- **Bug fix (Phase 1 tool):** verify_motion ka framemd5 audio frames bhi hash
+  karta tha; silent audio ka hash constant hone se gate ghalat FAIL deta tha
+  (zoompan output par sabit hua). Fix: `-map 0:v:0 -an` + accurate seek
+  (input-seek t-2 phir output-seek). Regression: joined.mp4 motion PASS,
+  kb14 motion ab PASS
+- Honest limits: geq masks 4K par slow; reverse poori clip memory mein load
+  karta hai (chhoti clips ke liye); stabilize ka test sirf run+duration hai,
+  quality subjective hai
+- Commit: (push ke baad)

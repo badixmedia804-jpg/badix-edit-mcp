@@ -48,18 +48,32 @@ def _probe(path):
     }
 
 
+def _seek_args(t):
+    """Accurate seek: input-seek to 2s before target, then output-seek the
+    rest. Pure input-seek returned the WRONG frame on some files (zoompan
+    output with muxed audio — verified false motion-gate FAIL), pure
+    output-seek is slow on long files. This is both fast and exact."""
+    pre = max(0.0, t - 2.0)
+    return ["-ss", str(pre)], ["-ss", str(t - pre)]
+
+
 def _frame_md5(path, t):
     """Hash of the decoded frame at time t (framemd5) + mean luma (black check)."""
+    pre, post = _seek_args(t)
+    # -map 0:v:0 -an is CRITICAL: framemd5 also hashes audio frames, and
+    # taking the last line could return a (silent) audio hash — that made
+    # the motion gate false-FAIL on zoompan output (Phase 3 finding).
     p = subprocess.run(
-        ["ffmpeg", "-v", "error", "-ss", str(t), "-i", path,
-         "-frames:v", "1", "-f", "framemd5", "-"],
+        ["ffmpeg", "-v", "error", *pre, "-i", path, *post,
+         "-map", "0:v:0", "-an", "-frames:v", "1", "-f", "framemd5", "-"],
         capture_output=True, text=True, timeout=180)
     h = None
     for line in p.stdout.splitlines():
         if line and not line.startswith("#") and "," in line:
             h = line.rsplit(",", 1)[-1].strip()
     q = subprocess.run(
-        ["ffmpeg", "-v", "error", "-ss", str(t), "-i", path, "-frames:v", "1",
+        ["ffmpeg", "-v", "error", *pre, "-i", path, *post, "-map", "0:v:0",
+         "-an", "-frames:v", "1",
          "-vf", "scale=16:16,format=gray", "-f", "rawvideo", "-"],
         capture_output=True, timeout=180)
     mean = (sum(q.stdout) / len(q.stdout)) if q.stdout else 0.0
@@ -127,7 +141,8 @@ def convert_format(input_path: str, output_path: str, width: int, height: int,
 @mcp.tool()
 def frame_grab(input_path: str, time_s: float, output_path: str) -> str:
     """Extract one frame as a JPG at time_s."""
-    _run(["ffmpeg", "-y", "-v", "error", "-ss", str(time_s), "-i", input_path,
+    pre, post = _seek_args(time_s)
+    _run(["ffmpeg", "-y", "-v", "error", *pre, "-i", input_path, *post,
           "-frames:v", "1", "-q:v", "3", output_path], timeout=180)
     return json.dumps({"frame": output_path, "time_s": time_s,
                        "size_bytes": os.path.getsize(output_path)})
@@ -141,7 +156,8 @@ def contact_sheet(input_path: str, times: list, output_path: str,
     frames = []
     for i, t in enumerate(times):
         f = os.path.join(tmp, f"f{i:02d}.jpg")
-        _run(["ffmpeg", "-y", "-v", "error", "-ss", str(t), "-i", input_path,
+        pre, post = _seek_args(t)
+        _run(["ffmpeg", "-y", "-v", "error", *pre, "-i", input_path, *post,
               "-frames:v", "1", "-vf", f"scale={frame_width}:-2", "-q:v", "3", f],
              timeout=180)
         frames.append(f)
@@ -253,8 +269,9 @@ def _evidence_frame(video_path, at_s, output_path):
     """Grab a proof frame next to the output; returns its path or None."""
     frame = output_path.rsplit(".", 1)[0] + "-frame.jpg"
     try:
-        _run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0.0, at_s)),
-              "-i", video_path, "-frames:v", "1", "-q:v", "3", frame], timeout=180)
+        pre, post = _seek_args(max(0.0, at_s))
+        _run(["ffmpeg", "-y", "-v", "error", *pre, "-i", video_path, *post,
+              "-frames:v", "1", "-q:v", "3", frame], timeout=180)
         return frame
     except Exception:
         return None
@@ -828,6 +845,366 @@ def beat_markers(input_path: str, min_bpm: float = 50.0,
     return json.dumps({"path": input_path, "beat_count": len(beats),
                        "bpm_estimate": bpm, "beats_s": beats[:500],
                        "method": "spectral-flux onset peaks (numpy)"})
+
+
+# ============================================================
+# Phase 3 — EFFECTS / TRANSITIONS / FILTERS / COLOR / MASKS /
+#           CHROMA KEY / BLEND MODES (ffmpeg-based)
+# ============================================================
+
+def _pixel_rgb(path, t, x, y):
+    """Decoded RGB of one pixel at time t — hard evidence for tests/tools."""
+    pre, post = _seek_args(t)
+    p = subprocess.run(
+        ["ffmpeg", "-v", "error", *pre, "-i", path, *post, "-frames:v", "1",
+         "-vf", f"crop=1:1:{x}:{y},format=rgb24", "-f", "rawvideo", "-"],
+        capture_output=True, timeout=180)
+    if len(p.stdout) < 3:
+        return None
+    return list(p.stdout[:3])
+
+
+def _norm_chain(w, h, fps):
+    return (f"scale={w}:{h}:flags=lanczos,setsar=1,fps={fps},format=yuv420p")
+
+
+XFADE_TRANSITIONS = [
+    "fade", "fadeblack", "fadewhite", "dissolve", "pixelize", "radial",
+    "hblur", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft",
+    "slideright", "slideup", "slidedown", "smoothleft", "smoothright",
+    "smoothup", "smoothdown", "circleopen", "circleclose", "rectcrop",
+    "diagtl", "diagtr", "diagbl", "diagbr", "hlslice", "hrslice",
+    "vuslice", "vdslice", "zoomin", "squeezeh", "squeezev", "coverleft",
+    "coverright", "revealleft", "revealright"]
+
+
+@mcp.tool()
+def apply_transition(input_a: str, input_b: str, output_path: str,
+                     transition: str = "fade", duration_s: float = 1.0,
+                     preset: str = "medium") -> str:
+    """Join two clips with an xfade transition + audio crossfade. Both are
+    normalised to the first clip's size/fps. transition: any ffmpeg xfade
+    name (fade, wipeleft, slideright, circleopen, dissolve, pixelize,
+    zoomin, ...). Returns probe + contact sheet (before/during/after)."""
+    if transition not in XFADE_TRANSITIONS:
+        raise ValueError(f"unknown transition {transition}; "
+                         f"choose from {XFADE_TRANSITIONS}")
+    ia, ib = _probe(input_a), _probe(input_b)
+    w, h = ia["video"]["width"], ia["video"]["height"]
+    fps = int(round(ia["video"]["fps"])) or 25
+    offset = max(0.0, ia["duration_s"] - duration_s)
+    fc = (f"[0:v]{_norm_chain(w, h, fps)}[va];"
+          f"[1:v]{_norm_chain(w, h, fps)}[vb];"
+          f"[va][vb]xfade=transition={transition}:duration={duration_s}:"
+          f"offset={offset:.3f}[v];"
+          f"[0:a]aresample=48000,aformat=channel_layouts=stereo[aa];"
+          f"[1:a]aresample=48000,aformat=channel_layouts=stereo[ab];"
+          f"[aa][ab]acrossfade=d={duration_s}[a]")
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_a, "-i", input_b,
+          "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    sheet = output_path.rsplit(".", 1)[0] + "-sheet.jpg"
+    contact_sheet(output_path,
+                  [max(0.1, offset - 0.3), offset + duration_s / 2,
+                   offset + duration_s + 0.3], sheet)
+    return json.dumps({"probe": _probe(output_path),
+                       "transition": transition, "duration_s": duration_s,
+                       "contact_sheet": sheet})
+
+
+FILTER_PRESETS = {
+    "bw":         "hue=s=0",
+    "sepia":      "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+    "vintage":    "curves=vintage,vignette=PI/4.5,noise=alls=8:allf=t",
+    "cold":       "colorbalance=rs=-0.10:bs=0.15:rm=-0.10:bm=0.15:rh=-0.05:bh=0.10,eq=saturation=0.9",
+    "warm":       "colorbalance=rs=0.12:bs=-0.12:rm=0.10:bm=-0.10:rh=0.08:bh=-0.08",
+    "vivid":      "eq=saturation=1.6:contrast=1.08,unsharp=5:5:0.6",
+    "fade-film":  "eq=contrast=0.88:brightness=0.04:saturation=0.8,curves=all='0/0.08 0.5/0.5 1/0.95'",
+    "invert":     "negate",
+    "blur":       "gblur=sigma=8",
+    "sharpen":    "unsharp=7:7:1.2:7:7:0.4",
+    "vignette":   "vignette=PI/4.5",
+    "film-grain": "noise=alls=18:allf=t+u",
+    "glitch":     "rgbashift=rh=6:bh=-6,noise=alls=10:allf=t",
+    "mirror":     "hflip",
+    "edge":       "edgedetect=low=0.1:high=0.4",
+    "pixelize":   "pixelize=width=12:height=12",
+}
+
+
+@mcp.tool()
+def apply_filter_preset(input_path: str, output_path: str, preset_name: str,
+                        preset: str = "medium") -> str:
+    """Apply a named look/effect filter. Presets: bw, sepia, vintage, cold,
+    warm, vivid, fade-film, invert, blur, sharpen, vignette, film-grain,
+    glitch, mirror, edge, pixelize. Returns probe + evidence frame."""
+    if preset_name not in FILTER_PRESETS:
+        raise ValueError(f"unknown preset {preset_name}; "
+                         f"choose from {sorted(FILTER_PRESETS)}")
+    info = _probe(input_path)
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+          "-vf", FILTER_PRESETS[preset_name] + ",format=yuv420p",
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    return json.dumps({"probe": _probe(output_path), "preset": preset_name,
+                       "filter": FILTER_PRESETS[preset_name],
+                       "evidence_frame": _evidence_frame(
+                           output_path, info["duration_s"] / 2, output_path)})
+
+
+@mcp.tool()
+def color_grade(input_path: str, output_path: str, brightness: float = 0.0,
+                contrast: float = 1.0, saturation: float = 1.0,
+                gamma: float = 1.0, temperature: float = 0.0,
+                preset: str = "medium") -> str:
+    """Manual color grade. brightness -1..1, contrast/saturation/gamma
+    ~0..3 (1 = neutral), temperature -1 (cold) .. 1 (warm) via color
+    balance. Returns probe + measured mean luma before/after + frame."""
+    info = _probe(input_path)
+    mid = info["duration_s"] / 2
+    _, luma_before = _frame_md5(input_path, mid)
+    t = max(-1.0, min(1.0, temperature)) * 0.15
+    vf = (f"eq=brightness={brightness}:contrast={contrast}:"
+          f"saturation={saturation}:gamma={gamma},"
+          f"colorbalance=rs={t:.3f}:bs={-t:.3f}:rm={t:.3f}:bm={-t:.3f}:"
+          f"rh={t:.3f}:bh={-t:.3f},format=yuv420p")
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_path, "-vf", vf,
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    _, luma_after = _frame_md5(output_path, mid)
+    return json.dumps({"probe": _probe(output_path),
+                       "grade": {"brightness": brightness, "contrast": contrast,
+                                 "saturation": saturation, "gamma": gamma,
+                                 "temperature": temperature},
+                       "mean_luma_before": luma_before,
+                       "mean_luma_after": luma_after,
+                       "evidence_frame": _evidence_frame(
+                           output_path, mid, output_path)})
+
+
+@mcp.tool()
+def chroma_key(input_path: str, output_path: str, key_color: str = "0x00FF00",
+               similarity: float = 0.2, blend: float = 0.05,
+               background_path: str = "", background_color: str = "black",
+               preset: str = "medium") -> str:
+    """Remove a solid key color (green screen) and composite over a
+    background video/image (background_path) or a solid background_color.
+    Returns probe + evidence frame."""
+    info = _probe(input_path)
+    w, h, dur = info["video"]["width"], info["video"]["height"], info["duration_s"]
+    fps = int(round(info["video"]["fps"])) or 25
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", input_path]
+    if background_path:
+        cmd += ["-stream_loop", "-1", "-i", background_path]
+        bg = (f"[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+              f"crop={w}:{h},fps={fps},setsar=1[bg];")
+    else:
+        bg = f"color=c={background_color}:s={w}x{h}:r={fps}:d={dur}[bg];"
+    fc = (bg + f"[0:v]format=rgba,chromakey={key_color}:{similarity}:{blend}[fg];"
+          "[bg][fg]overlay=0:0,format=yuv420p[v]")
+    cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "0:a",
+            *VCODEC, "-preset", preset, "-crf", "18", *ACODEC,
+            "-t", str(dur), output_path]
+    _run(cmd)
+    return json.dumps({"probe": _probe(output_path), "key_color": key_color,
+                       "similarity": similarity, "blend": blend,
+                       "background": background_path or background_color,
+                       "evidence_frame": _evidence_frame(
+                           output_path, dur / 2, output_path)})
+
+
+@mcp.tool()
+def apply_mask(input_path: str, output_path: str, mask_type: str = "circle",
+               feather: float = 24.0, background_color: str = "black",
+               preset: str = "medium") -> str:
+    """Shape mask over a solid background. mask_type: 'circle' (soft round
+    window), 'soft-rect' (feathered rectangle inset), 'letterbox' (2.39:1
+    black bars). feather = edge softness in pixels. Note: geq masks are
+    per-pixel — slower at 4K. Returns probe + evidence frame."""
+    info = _probe(input_path)
+    w, h, dur = info["video"]["width"], info["video"]["height"], info["duration_s"]
+    fps = int(round(info["video"]["fps"])) or 25
+    if mask_type == "letterbox":
+        bar = int((h - w / 2.39) / 2)
+        vf = (f"drawbox=x=0:y=0:w={w}:h={bar}:color=black:t=fill,"
+              f"drawbox=x=0:y={h - bar}:w={w}:h={bar}:color=black:t=fill,"
+              "format=yuv420p")
+        _run(["ffmpeg", "-y", "-v", "error", "-i", input_path, "-vf", vf,
+              *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    elif mask_type in ("circle", "soft-rect"):
+        if mask_type == "circle":
+            alpha = (f"255*clip((min(W,H)*0.42-hypot(X-W/2,Y-H/2))/{feather}"
+                     "+0.5,0,1)")
+        else:
+            inset = int(min(w, h) * 0.06)
+            alpha = (f"255*clip((min(min(X,W-X),min(Y,H-Y))-{inset})/{feather}"
+                     "+0.5,0,1)")
+        fc = (f"color=c={background_color}:s={w}x{h}:r={fps}:d={dur}[bg];"
+              f"[0:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+              f"a='{alpha}'[fg];[bg][fg]overlay=0:0,format=yuv420p[v]")
+        _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+              "-filter_complex", fc, "-map", "[v]", "-map", "0:a",
+              *VCODEC, "-preset", preset, "-crf", "18", *ACODEC,
+              "-t", str(dur), output_path])
+    else:
+        raise ValueError(f"unknown mask_type {mask_type}")
+    return json.dumps({"probe": _probe(output_path), "mask_type": mask_type,
+                       "evidence_frame": _evidence_frame(
+                           output_path, dur / 2, output_path)})
+
+
+BLEND_MODES = ["normal", "addition", "multiply", "screen", "overlay",
+               "darken", "lighten", "difference", "exclusion", "softlight",
+               "hardlight", "dodge", "burn", "average", "negation"]
+
+
+@mcp.tool()
+def blend_videos(input_a: str, input_b: str, output_path: str,
+                 mode: str = "screen", opacity: float = 1.0,
+                 preset: str = "medium") -> str:
+    """Blend two videos with a blend mode (screen, multiply, overlay,
+    difference, softlight, ...). B is normalised to A's size/fps; audio
+    comes from A; length = shorter input. Returns probe + frame."""
+    if mode not in BLEND_MODES:
+        raise ValueError(f"unknown mode {mode}; choose from {BLEND_MODES}")
+    ia, ib = _probe(input_a), _probe(input_b)
+    w, h = ia["video"]["width"], ia["video"]["height"]
+    fps = int(round(ia["video"]["fps"])) or 25
+    dur = min(ia["duration_s"], ib["duration_s"])
+    fc = (f"[0:v]{_norm_chain(w, h, fps)}[va];"
+          f"[1:v]{_norm_chain(w, h, fps)}[vb];"
+          f"[va][vb]blend=all_mode={mode}:all_opacity={opacity},"
+          "format=yuv420p[v]")
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_a, "-i", input_b,
+          "-filter_complex", fc, "-map", "[v]", "-map", "0:a",
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC,
+          "-t", str(dur), output_path])
+    return json.dumps({"probe": _probe(output_path), "mode": mode,
+                       "opacity": opacity,
+                       "evidence_frame": _evidence_frame(
+                           output_path, dur / 2, output_path)})
+
+
+@mcp.tool()
+def change_speed(input_path: str, output_path: str, factor: float = 2.0,
+                 preset: str = "medium") -> str:
+    """Change playback speed (0.25x slow-mo .. 4x fast) with pitch-corrected
+    audio (atempo chain). Returns probe with the new duration."""
+    if not 0.25 <= factor <= 4.0:
+        raise ValueError("factor must be between 0.25 and 4.0")
+    chain, f = [], factor
+    while f > 2.0:
+        chain.append("atempo=2.0"); f /= 2.0
+    while f < 0.5:
+        chain.append("atempo=0.5"); f /= 0.5
+    chain.append(f"atempo={f:.4f}")
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+          "-filter_complex",
+          f"[0:v]setpts=PTS/{factor},format=yuv420p[v];"
+          f"[0:a]{','.join(chain)}[a]",
+          "-map", "[v]", "-map", "[a]",
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    return json.dumps({"probe": _probe(output_path), "factor": factor,
+                       "input_duration_s": _probe(input_path)["duration_s"]})
+
+
+@mcp.tool()
+def reverse_video(input_path: str, output_path: str,
+                  preset: str = "medium") -> str:
+    """Reverse a clip (video + audio). Loads the whole clip into memory —
+    keep inputs short. Returns probe."""
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+          "-vf", "reverse,format=yuv420p", "-af", "areverse",
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    return json.dumps({"probe": _probe(output_path)})
+
+
+@mcp.tool()
+def zoom_pan(input_path: str, output_path: str, duration_s: float = 5.0,
+             zoom_end: float = 1.5, direction: str = "in",
+             width: int = 1280, height: int = 720, fps: int = 25,
+             preset: str = "medium") -> str:
+    """Ken Burns zoom/pan over a still image (or a video's first frame).
+    direction 'in' zooms from 1x to zoom_end, 'out' the reverse. Silent
+    AAC track included so the clip joins cleanly with others."""
+    src = input_path
+    tmp_png = None
+    if _has_video(input_path) and not input_path.lower().endswith(
+            (".jpg", ".jpeg", ".png", ".webp")):
+        tmp_png = tempfile.mktemp(suffix=".png", prefix="badix-kb-")
+        _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+              "-frames:v", "1", tmp_png], timeout=180)
+        src = tmp_png
+    frames = int(duration_s * fps)
+    if direction == "in":
+        z = f"1+({zoom_end}-1)*on/{frames}"
+    else:
+        z = f"{zoom_end}-({zoom_end}-1)*on/{frames}"
+    vf = (f"scale={width * 4}:{height * 4}:flags=lanczos,"
+          f"zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+          f"d={frames}:s={width}x{height}:fps={fps},format=yuv420p")
+    tmp_vid = tempfile.mktemp(suffix=".mp4", prefix="badix-kb-")
+    try:
+        # Video-only first: adding the silent-audio input in the same graph
+        # froze zoompan output (verified by frame hashes) — mux after.
+        _run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vf", vf,
+              "-frames:v", str(frames),
+              *VCODEC, "-preset", preset, "-crf", "18", "-an", tmp_vid])
+        _run(["ffmpeg", "-y", "-v", "error", "-i", tmp_vid,
+              "-f", "lavfi", "-i",
+              "anullsrc=channel_layout=stereo:sample_rate=48000",
+              "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+              "-t", str(duration_s), *ACODEC, output_path])
+    finally:
+        for f in (tmp_png, tmp_vid):
+            if f and os.path.exists(f):
+                os.unlink(f)
+    sheet = output_path.rsplit(".", 1)[0] + "-sheet.jpg"
+    contact_sheet(output_path, [0.2, duration_s / 2, duration_s - 0.2], sheet)
+    return json.dumps({"probe": _probe(output_path), "direction": direction,
+                       "zoom_end": zoom_end, "contact_sheet": sheet})
+
+
+@mcp.tool()
+def pad_blur_background(input_path: str, output_path: str, width: int = 1080,
+                        height: int = 1920, blur: float = 40.0,
+                        preset: str = "medium") -> str:
+    """Fit a video into a new aspect (default 9:16) with a blurred,
+    zoomed copy of itself filling the background — the standard
+    landscape-to-vertical treatment. Returns probe + frame."""
+    info = _probe(input_path)
+    fc = (f"[0:v]split[a][b];"
+          f"[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
+          f"crop={width}:{height},gblur=sigma={blur}[bg];"
+          f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
+          f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]")
+    _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+          "-filter_complex", fc, "-map", "[v]", "-map", "0:a",
+          *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    return json.dumps({"probe": _probe(output_path),
+                       "evidence_frame": _evidence_frame(
+                           output_path, info["duration_s"] / 2, output_path)})
+
+
+@mcp.tool()
+def stabilize_video(input_path: str, output_path: str,
+                    smoothing: int = 10, preset: str = "medium") -> str:
+    """Two-pass stabilization (vidstabdetect + vidstabtransform). Best on
+    handheld footage with a clear subject. Returns probe + frame."""
+    info = _probe(input_path)
+    trf = tempfile.mktemp(suffix=".trf", prefix="badix-stab-")
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+              "-vf", f"vidstabdetect=shakiness=5:accuracy=15:result={trf}",
+              "-f", "null", "-"])
+        _run(["ffmpeg", "-y", "-v", "error", "-i", input_path,
+              "-vf", f"vidstabtransform=input={trf}:smoothing={smoothing},"
+                     "unsharp=5:5:0.8,format=yuv420p",
+              *VCODEC, "-preset", preset, "-crf", "18", *ACODEC, output_path])
+    finally:
+        if os.path.exists(trf):
+            os.unlink(trf)
+    return json.dumps({"probe": _probe(output_path), "smoothing": smoothing,
+                       "evidence_frame": _evidence_frame(
+                           output_path, info["duration_s"] / 2, output_path)})
 
 
 if __name__ == "__main__":

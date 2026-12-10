@@ -48,6 +48,27 @@ par 120.2 BPM detected.
 **Setup note:** Phase 2 ke liye `pip install -r requirements.txt` (faster-whisper
 + numpy add hue). Whisper ka `base` model pehli dafa ~145MB download hota hai.
 
+## Phase 3 tools — Effects / Transitions / Color / Masks (complete, 2026-12-10)
+| Tool | Kaam |
+|---|---|
+| `apply_transition` | Do clips ke darmiyan xfade transition (fade, wipe, slide, circleopen, dissolve, pixelize, zoomin... 36 types) + audio crossfade |
+| `apply_filter_preset` | 16 look presets: bw, sepia, vintage, cold, warm, vivid, fade-film, invert, blur, sharpen, vignette, film-grain, glitch, mirror, edge, pixelize |
+| `color_grade` | Brightness/contrast/saturation/gamma/temperature + luma before/after measured |
+| `chroma_key` | Green screen hatana, background video/image/rang par composite |
+| `apply_mask` | Circle / soft-rect / letterbox mask |
+| `blend_videos` | Blend modes: screen, multiply, overlay, difference, softlight... |
+| `change_speed` | 0.25x–4x speed, pitch-corrected audio |
+| `reverse_video` | Clip ulta chalana |
+| `zoom_pan` | Ken Burns zoom/pan still image par |
+| `pad_blur_background` | 9:16 fit blurred background ke saath |
+| `stabilize_video` | Two-pass stabilization (vidstab) |
+
+Acceptance test: **32/32 PASS** (`test_phase3.py`) — pixel-level saboot
+(screen blend red+blue=magenta [255,0,255], chroma corner blue/subject white,
+circle mask corner black/centre white, wipe direction, speed durations).
+Is phase mein motion gate ka aik asal bug bhi pakda aur fix hua: framemd5
+audio frames bhi hash karta tha, jis se gate ghalat FAIL de sakta tha.
+
 ---
 
 # Doston ke liye asaan setup guide 🎬
@@ -145,6 +166,6 @@ Jab naye tools (Phase 2, 3, ...) aayein:
 
 ## Aage ke phases
 Plan: `PLAN.md` · CapCut features ki mukammal report: `CAPCUT-FEATURES-REPORT.md`
-(Phase 2 text/audio ✅ complete, Phase 3 effects/color, Phase 4–5 AI tools, Phase 6 Codespace connector)
+(Phase 2 text/audio ✅ complete, Phase 3 effects/color ✅ complete, Phase 4–5 AI tools, Phase 6 Codespace connector)
 
 © BadiX Media
